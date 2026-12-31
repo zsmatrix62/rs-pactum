@@ -37,7 +37,7 @@
 
 ## 登录、会话、重登、续期与 OCR
 
-- 登录流程同 `emtl-rs`：验证码图 → OCR → POST `/Login/Authentication`（`userId`、RSA base64 密码、`randNumber`、`identifyCode`、`duration=180`、`authCode=""`、`type="Z"` 等表单 + 头）→ GET `/Trade/Buy` 提取 `em_validatekey`；空 `validate_key` 判失败。
+- 登录流程同 `emtl-rs`：验证码图 → OCR → POST `/Login/AuthenticationSec`（`userId`、RSA base64 密码、`randNumber`、`identifyCode`、`duration=180`、`authCode=""`、`type="Z"` 等表单 + 头）→ GET `/Trade/Buy` 提取 `em_validatekey`；空 `validate_key` 判失败。
 - 登录重试：每次 Login 最多 8 个验证码换图周期、间隔可注入（默认 300ms）；**实际发往券商的 POST 次数受 `LoginRequest.MaxAttempts`（1..8，account 按剩余 N/M 预算截断）限制**。solver 未配置/`UnavailableSolver` → `InvalidInput`（`config_error`）；sidecar 超时/不可用/协议错/熔断 → 立即中止本次 Login，`CaptchaUnavailable`（`MaybeSent=false`，`LoginAttempts` 回报已实际提交次数）；图片无效/识别码为空或非法 → 不提交、换图且不耗登录预算，连续 3 次无效输出或 0 次提交耗尽周期 → `CaptchaUnavailable`；`Transport` 立即返回。
 - **`LoginFailed` 归类**：上游验证码错与密码错返回同一报文，**无法区分、不靠文案分类**；`LoginFailed` 统一映射为 `CaptchaFailed`（可退避重试）；EMTL 客户端每次尝试内部最多 8 次。`AuthFailed` 仅用于本地凭据缺失/非法等可明确判定情形；**所有真实发往券商的登录 POST 尝试**（每次验证码换图/密码尝试均计 1 次，`CaptchaFailed`/`LoginFailed` 合计）共享 `account` 的全局身份失败预算（见 `06-security.md`）：达 N 进入指数冷却，达硬上限 M 停止自动重试、置 `offline_reason=auth_failed` 并持久化硬锁，需下游重开更新凭据；适配器须在登录错误中通过 **`LoginAttempts` 回报实际提交次数**（内部循环不能只报 1 次总失败）。**solver 未配置/不可用/输出无效且未提交**不产生真实尝试，不计预算；运行中 solver 不可用走 `CaptchaUnavailable`/`solver_unavailable` 暂态退避，不得写成 `auth_failed` 或 `config_error`（未配置除外）。
 - 会话：服务端 `duration=180` 分钟；客户端不本地计时过期；`Status=-2`（会话过期）由适配器映射 `SessionExpired, MaybeSent=false` 上抛；**`account` 在账户锁内单飞 `LoginWithDuration`/`Renew` 后重试一次**（下单同样最多重发一次，因 `-2` 明确未受理；其他 `Transport`/`Decode`/HTTP 非 200 不重发）；第二次仍 `-2` 返回 `SessionExpired, MaybeSent=false`；**收到 `-2`/重登失败/认证失败时清空内存 `validate_key` 并同步 `account` 状态**；网络/超时/断连**不判会话失效、不删会话**。

@@ -57,7 +57,7 @@ func TestLoginSuccessFormHeadersCookieAndNoCaptchaCookie(t *testing.T) {
 	if !strings.Contains(u, ".") {
 		t.Fatalf("randNumber should be float formatted: %q", u)
 	}
-	if login.Method != "POST" || login.Path != "/Login/Authentication" || login.Query != "validatekey=" {
+	if login.Method != "POST" || login.Path != "/Login/AuthenticationSec" || login.Query != "" {
 		t.Fatalf("login request: %+v", login)
 	}
 	wantOrder := []string{"userId", "password", "randNumber", "identifyCode", "duration", "authCode", "type", "secInfo"}
@@ -104,7 +104,7 @@ func TestLoginMaxAttemptsTruncatesPostsAndSleeps(t *testing.T) {
 				case "/Login/YZM":
 					w.Header().Set("Content-Type", "image/png")
 					_, _ = w.Write(png)
-				case "/Login/Authentication":
+				case "/Login/AuthenticationSec":
 					writeJSON(w, `{"Status":"-1","Message":"您输入的信息有误，请重新输入!"}`)
 				default:
 					http.NotFound(w, r)
@@ -124,7 +124,7 @@ func TestLoginMaxAttemptsTruncatesPostsAndSleeps(t *testing.T) {
 			if be.Kind != broker.ErrCaptchaFailed || be.MaybeSent || be.LoginAttempts != maxAttempts {
 				t.Fatalf("broker error = %+v", be)
 			}
-			if got := log.countPath("/Login/Authentication"); got != maxAttempts {
+			if got := log.countPath("/Login/AuthenticationSec"); got != maxAttempts {
 				t.Fatalf("POST count = %d, want %d", got, maxAttempts)
 			}
 			if got := log.countPath("/Login/YZM"); got != maxAttempts {
@@ -150,7 +150,7 @@ func TestLoginMissingValidateKeyRetries(t *testing.T) {
 		switch r.URL.Path {
 		case "/Login/YZM":
 			_, _ = w.Write(png)
-		case "/Login/Authentication":
+		case "/Login/AuthenticationSec":
 			http.SetCookie(w, &http.Cookie{Name: "EM_SESSION", Value: "s", Path: "/"})
 			writeJSON(w, `{"Status":0}`)
 		case "/Trade/Buy":
@@ -164,7 +164,7 @@ func TestLoginMissingValidateKeyRetries(t *testing.T) {
 	if be.Kind != broker.ErrCaptchaFailed || be.LoginAttempts != 2 || be.MaybeSent {
 		t.Fatalf("err = %+v", be)
 	}
-	if log.countPath("/Login/Authentication") != 2 || log.countPath("/Trade/Buy") != 2 {
+	if log.countPath("/Login/AuthenticationSec") != 2 || log.countPath("/Trade/Buy") != 2 {
 		t.Fatalf("paths: %+v", log.all())
 	}
 	if a.SessionState().Status != broker.SessionOffline {
@@ -203,7 +203,7 @@ func TestLoginInvalidOutputsDoNotSubmitAndAbortAfter3(t *testing.T) {
 			if be.Kind != broker.ErrCaptchaUnavailable || be.LoginAttempts != 0 || be.MaybeSent {
 				t.Fatalf("err = %+v", be)
 			}
-			if log.countPath("/Login/Authentication") != 0 {
+			if log.countPath("/Login/AuthenticationSec") != 0 {
 				t.Fatal("invalid output must not POST")
 			}
 			if log.countPath("/Login/YZM") != 3 || len(sleeps) != 2 {
@@ -246,7 +246,7 @@ func TestLoginSolverUnavailableAndTransient(t *testing.T) {
 	if be.Kind != broker.ErrCaptchaUnavailable || be.LoginAttempts != 0 || be.MaybeSent {
 		t.Fatalf("transient err = %+v", be)
 	}
-	if log.countPath("/Login/Authentication") != 0 {
+	if log.countPath("/Login/AuthenticationSec") != 0 {
 		t.Fatal("transient solver must not POST")
 	}
 
@@ -274,7 +274,7 @@ func TestLoginHTTP429And500(t *testing.T) {
 				switch r.URL.Path {
 				case "/Login/YZM":
 					_, _ = w.Write(png)
-				case "/Login/Authentication":
+				case "/Login/AuthenticationSec":
 					if tc.headerValue != "" {
 						w.Header().Set("Retry-After", tc.headerValue)
 					}
@@ -345,7 +345,7 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 			case "/Login/YZM":
 				w.Header().Set("Content-Type", "image/png")
 				_, _ = w.Write(png)
-			case "/Login/Authentication":
+			case "/Login/AuthenticationSec":
 				http.SetCookie(w, &http.Cookie{Name: "EM_SESSION", Value: "s", Path: "/"})
 				writeJSON(w, `{"Status":0}`)
 			case "/Trade/Buy":
@@ -370,7 +370,7 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 		requireNoError(t, err)
 		state, err := a.Renew(context.Background(), broker.RenewRequest{MaxAttempts: 1})
 		requireNoError(t, err)
-		if state.Status != broker.SessionOnline || log.countPath("/Login/Authentication") != 1 || log.countPath("/Com/queryAssetAndPositionV1") != 1 {
+		if state.Status != broker.SessionOnline || log.countPath("/Login/AuthenticationSec") != 1 || log.countPath("/Com/queryAssetAndPositionV1") != 1 {
 			t.Fatalf("state=%+v reqs=%+v", state, log.all())
 		}
 	})
@@ -388,7 +388,7 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 		if be.Kind != broker.ErrDecode || state.Status != broker.SessionOnline || a.client.ValidateKey() != "K1" {
 			t.Fatalf("be=%+v state=%+v key=%q", be, state, a.client.ValidateKey())
 		}
-		if log.countPath("/Login/Authentication") != 1 {
+		if log.countPath("/Login/AuthenticationSec") != 1 {
 			t.Fatal("Decode must not trigger relogin")
 		}
 	})
@@ -416,7 +416,7 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 			switch r.URL.Path {
 			case "/Login/YZM":
 				_, _ = w.Write(png)
-			case "/Login/Authentication":
+			case "/Login/AuthenticationSec":
 				loginCount.Add(1)
 				http.SetCookie(w, &http.Cookie{Name: "EM_SESSION", Value: "s", Path: "/"})
 				writeJSON(w, `{"Status":0}`)
@@ -437,7 +437,7 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 		key.Store("K2")
 		state, err := a.Renew(context.Background(), broker.RenewRequest{MaxAttempts: 2})
 		requireNoError(t, err)
-		if state.Status != broker.SessionOnline || a.client.ValidateKey() != "K2" || loginCount.Load() != 2 || log.countPath("/Login/Authentication") != 2 {
+		if state.Status != broker.SessionOnline || a.client.ValidateKey() != "K2" || loginCount.Load() != 2 || log.countPath("/Login/AuthenticationSec") != 2 {
 			t.Fatalf("state=%+v key=%q logins=%d", state, a.client.ValidateKey(), loginCount.Load())
 		}
 	})
@@ -451,7 +451,7 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 			switch r.URL.Path {
 			case "/Login/YZM":
 				_, _ = w.Write(pngLocal)
-			case "/Login/Authentication":
+			case "/Login/AuthenticationSec":
 				n := loginCount.Add(1)
 				if n == 1 {
 					http.SetCookie(w, &http.Cookie{Name: "EM_SESSION", Value: "s", Path: "/"})

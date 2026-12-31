@@ -114,3 +114,5 @@
 - **测试库隔离/覆盖率/基线门禁**：CI/nightly 设置 `PACTUM_TEST_ADMIN_DSN` 与 `PACTUM_TEST_RUN_ID` 时，testkit 建模板库并复制全表到每个测试进程独立 `pactum_test_<runid>_w<pid>` 库，校验表数量并清理超 TTL 残留库；本地共享实例无 CREATE DATABASE 权限，保持 `-p 1` 共享库回退（由 `decisions` 显式记录）。CI MySQL job 生成核心包覆盖率报告（<80% warning），static job 运行 `TestRedshiftBaselineMappingGate` 并上传 `traceability-matrix.md`。
 - **redshift-x 基线映射**：`testdata/replay/redshift_baseline.json` 固定 `redshift-x@841e0f71b549d0c053e6ed6dec1ec8d30f525af6` 的 153 条 `任务场景/执行进度.md` 清单：6 条 mapped 到 replay 场景、147 条 intentional_difference 均附差异说明，0 pending；CI gate 强制 153 条完整且 pending 为 0。
 - **真实妙想 e2e 参数化**：`TestMiaoxiangRealSimulatedFlow` 通过环境变量接收受控模拟账户凭据、标的、限价与数量，走真实 API/MySQL/适配器全流程并验证订单提交/成交或撤单、事件、跨调用方隔离、重启恢复；nightly 已配置对应 secrets 接线，未提供凭据时按“缺凭据不得报通过”失败。
+
+- **EMTL live login endpoint update**：2027-01-01 实测东财交易站点前端已切换到 `POST /Login/AuthenticationSec`（响应 `Status` 可为字符串 `"0"`/`"-1"`，成功仍通过 `GET /Trade/Buy` 提取 `em_validatekey`）；适配器与测试已同步更新到新端点并保留原表单字段/错误分类/重试口径。真实账户登录验证仍受上游拒绝（`CaptchaFailed` / “您输入的信息有误”），需用户确认账号状态/密码或完成风控解锁后再重试。

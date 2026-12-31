@@ -84,7 +84,7 @@ func (e Endpoints) Captcha() string {
 }
 
 func (e Endpoints) Login() string {
-	return e.BaseURL + "/Login/Authentication?validatekey="
+	return e.BaseURL + "/Login/AuthenticationSec"
 }
 
 func (e Endpoints) TradeBuy() string {
