@@ -1,0 +1,87 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+      - name: vet
+        run: go vet ./...
+      - name: mod verify
+        run: go mod verify && go mod tidy -diff
+      - name: build static
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -ldflags "-s -w" ./...
+
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: unit tests (race, short)
+        run: go test -race -short -p 1 ./...
+
+  mysql:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: pactum_test
+          MYSQL_USER: pactum
+          MYSQL_PASSWORD: pactum
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -upactum -ppactum"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      PACTUM_TEST_MYSQL_DSN: "pactum:pactum@tcp(127.0.0.1:3306)/pactum_test?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4"
+      PACTUM_TEST_REQUIRE_DB: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: integration tests (real MySQL, race)
+        run: go test -race -p 1 -timeout 10m ./internal/store ./internal/engine ./internal/api ./internal/account
+      - name: migration dry-run
+        run: |
+          go build -o /tmp/pactum ./cmd/pactum
+          cat > /tmp/ci-config.yaml <<YAML
+          mode: prod
+          db:
+            dsn: "${PACTUM_TEST_MYSQL_DSN}"
+            migrate_dsn: "${PACTUM_TEST_MYSQL_DSN}"
+          keys:
+            encryption_file: /tmp/keys/master.keys
+            fingerprint_file: /tmp/keys/fingerprint.keys
+            fuyao_api_key_file: /tmp/keys/fuyao.key
+          YAML
+          chmod 600 /tmp/ci-config.yaml
+          mkdir -p /tmp/keys && printf 'enc_v1=%s\n' "$(head -c32 /dev/urandom | base64 -w0)" > /tmp/keys/master.keys && printf 'fp_v1=%s\n' "$(head -c32 /dev/urandom | base64 -w0)" > /tmp/keys/fingerprint.keys && printf 'dummy\n' > /tmp/keys/fuyao.key && chmod 600 /tmp/keys/*
+          /tmp/pactum migrate --config /tmp/ci-config.yaml --dry-run

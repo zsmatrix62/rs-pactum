@@ -71,10 +71,10 @@
 
 ## 持久化
 
-- 表：`callers`（`api_key_hash`、`last_event_seq`）、`trading_calendar`+`meta`、`accounts`（身份指纹 + 指纹密钥版本）、`account_secrets`（密文/key_id）、`contracts`（含 `paused_by_user`、`valid_until`、`params_json`、`fingerprint`/`fingerprint_version`）、`contract_directions`、`orders`（含 `trade_date`、`submit_started_at/ended_at`、券商号字段）、`fills`、`signals`（含 `queue_seq`/`queue_status`）、`events`、`audit_logs`。
-- 全部永久保留；计数不存冗余，从 `orders` 推导（行锁 + 当前读）。
+- 表：`pctm_callers`（`api_key_hash`、`last_event_seq`）、`pctm_trading_calendar`+`meta`、`pctm_accounts`（身份指纹 + 指纹密钥版本）、`pctm_account_secrets`（密文/key_id）、`pctm_contracts`（含 `paused_by_user`、`valid_until`、`params_json`、`fingerprint`/`fingerprint_version`）、`pctm_contract_directions`、`pctm_orders`（含 `trade_date`、`submit_started_at/ended_at`、券商号字段）、`pctm_fills`、`pctm_signals`（含 `queue_seq`/`queue_status`）、`pctm_events`、`pctm_audit_logs`。
+- 全部永久保留；计数不存冗余，从 `pctm_orders` 推导（行锁 + 当前读）。
 - 唯一键：`contracts(caller_id, client_contract_id)`；`contract_directions(account_key, symbol, direction)`；`orders(contract_id, seq)`、`(account_key, broker_order_id)`、`(account_key, broker_order_date, broker_order_no)`；`fills(order_id, trade_id)`；`signals(caller_id, signal_id)`、`(contract_id, queue_seq)`；`events(caller_id, seq)`；`accounts(broker_type, identity_fingerprint)`、`(caller_id, client_account_id)`。
-- 锁顺序：`callers`（事件序号行）→ `contracts` → `orders`/`signals`；事件 `seq` 在锁 `callers` 行事务内递增，保证调用方内分配顺序 = 提交可见顺序、按 `after` 轮询不漏事件。
+- 锁顺序：`pctm_callers`（事件序号行）→ `pctm_contracts` → `pctm_orders`/`pctm_signals`；事件 `seq` 在锁 `pctm_callers` 行事务内递增，保证调用方内分配顺序 = 提交可见顺序、按 `after` 轮询不漏事件。
 - 标识列与唯一键使用二进制排序规则（大小写敏感）。
 - 事务边界：见 `08-persistence.md`（创建契约+占用+事件；信号受理/去重+扣次数+建单+事件；出队；提交开始/结束落库；提交结果+契约推进同事务；成交/盯单；契约状态变化+释放占用/清队列；账户密文/会话替换；核对触发）。
 - 启动顺序：读回 → 全部 offline → 解密登录（失败保持 offline 不立即 unknown）→ 核对/认领（置 unknown 同事务 active→paused）→ 到期/日终扫描；运行中定期扫描过期队列/valid_until/max_days。

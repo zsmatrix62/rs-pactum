@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "requirements": [
+    {"id": "REQ-CONTRACT", "title": "contract schema/strict decode/fingerprint", "tests": ["TestParseCreateContractOK", "TestParseCreateContractStrictErrors", "TestFingerprintStableAndPriceShape"]},
+    {"id": "REQ-PRICING", "title": "price/quantity protection rules", "tests": ["TestLimitsAndPriceModes", "TestQuantityRules", "FuzzPlan"]},
+    {"id": "REQ-ENGINE-STATE", "title": "state machine, queue, unknown pause, control", "tests": ["TestRepeatQueueAndPollFills", "TestSignalRejectAndControls", "TestSubmitUnknownPausesContract"]},
+    {"id": "REQ-STORE", "title": "MySQL DDL/locks/idempotency/audit truncation/events", "tests": ["TestCallerAccountContractEventsAudit", "TestConcurrentCreateContract", "TestMigrateAndValidateSchema"]},
+    {"id": "REQ-SECURITY", "title": "encryption/fingerprint/login budget/hard lock/rekey/canary", "tests": ["TestCipherRoundTripAndTamper", "TestLoginBudgetHardLockAndReopen", "TestReencryptAllCAS", "TestCanaryNoCredentialLeak"]},
+    {"id": "REQ-API", "title": "HTTP API strict JSON/errors/rate limit/e2e", "tests": ["TestAPIEndToEnd", "TestAPIErrorsStrictAndHealth", "TestAPIRateLimit"]},
+    {"id": "REQ-BROKER-EMTL", "title": "EMTL protocol adapter mapping", "tests": ["internal/broker/emtl"]},
+    {"id": "REQ-BROKER-MIAOXIANG", "title": "Miaoxiang adapter mapping", "tests": ["internal/broker/miaoxiang"]},
+    {"id": "REQ-MARKET", "title": "market calendar/session/time", "tests": ["TestTradingSessionAndSeconds", "TestFuyaoTradingDays"]},
+    {"id": "REQ-DEPLOY", "title": "config check/migrate/single-instance deployment", "tests": ["internal/config", "cmd/pactum"]}
+  ]
+}

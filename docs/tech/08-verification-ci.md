@@ -24,7 +24,7 @@
 - **`broker/fake`**：按方法脚本队列（`Login/Renew/Snapshot/Orders/Trades/Submit/Cancel`），响应/错误可脚本化（`MaybeSent`、`Complete=false`、`RateLimited`、`SessionExpired`、行级 `unknown`）；记录带序号调用日志（互斥）；支持阻塞通道编排竞态（撤单 vs 成交、终止 vs 提交开始）；按 `BrokerKind` 返回能力；`var _ broker.Broker = (*Fake)(nil)`。
 - **`market/fake`**：`map[Symbol]Quote/SecurityInfo`、日历集合、按调用返回错误/缺字段/停牌/涨跌停边界。
 - **`clock` 假时钟**：`Now/Set/Advance` + 手动触发定时器/节拍；推进 08:30/09:30/11:30/13:00/14:57/15:00/跨日驱动调度；不另建 `clock/fake` 包。
-- **MySQL 测试库**：`PACTUM_TEST_MYSQL_DSN`（CI service 或本地 Compose，**不引 testcontainers**）。本地无 DSN 时仅允许显式 `PACTUM_TEST_ALLOW_SKIP_DB=1` 跳过；**CI 不得设置该变量，DSN 缺失即失败**。
+- **MySQL 测试库**：`PACTUM_TEST_MYSQL_DSN`（CI service 或本地 Compose，**不引 testcontainers**）。本地无 DSN 时集成测试显式 skip；**CI 设 `PACTUM_TEST_REQUIRE_DB=1`，DSN 缺失即失败**。
   - 首次建模板库跑全部迁移；子库按 `SHOW TABLES` **复制全表**并校验表数量，不硬编码表清单；库名带 `pactum_test_<runid>_` 前缀，启动与定时清理超 TTL 的残留库，单测设超时。
   - 普通用例可用每 worker 共享库 + 唯一键/账户范围隔离；**engine 扫描类（全局查询/到期/日终/核对/认领）与并发/锁用例必须用独立库并真实提交**（回滚夹具会隐藏行锁与串扰）。
 - **API harness**：`{URL, Store, Broker, Market, Clock, LogBuf}`；辅助发送请求、断言状态码/错误体；canary 哨兵写入 API Key/密码/密文走正常、校验失败、登录失败、券商报错、panic、审计截断、轮换路径，断言响应/日志/审计/事件不含哨兵、完整 Authorization/密文及其 base64。
@@ -113,7 +113,7 @@
 - 配置校验：启动/`pactum config check` 校验必填、密钥环文件权限/内容、非回环必须 TLS、可信代理 CIDR；非法 fail-fast；CLI 单测/集成覆盖 `config check`、`caller`、`rekey`。
 - 迁移门禁：发布前 `pactum migrate --dry-run`（或先迁移后部署），`serve` 只校验版本/checksum 不自动迁移；版本/checksum 双校验；DDL 账号与运行 DML 账号分离验证。
 - 健康烟雾：部署后 `/healthz`、`/readyz`、401 鉴权、严格 JSON 400、DB 连接、无敏感响应；就绪前不切流量。
-- 备份/恢复演练：nightly 或发布前用**合成/隔离测试库**（严禁恢复生产备份到 CI）验证 `mysqldump --single-transaction` 恢复、`schema_migrations`/关键表/引用一致性；密钥与密文分开保管；保留期与演练周期写入 checklist 并留档。
+- 备份/恢复演练：nightly 或发布前用**合成/隔离测试库**（严禁恢复生产备份到 CI）验证 `mysqldump --single-transaction` 恢复、`pctm_schema_migrations`/关键表/引用一致性；密钥与密文分开保管；保留期与演练周期写入 checklist 并留档。
 
 ## 可测试性预留（实现必须支持）
 

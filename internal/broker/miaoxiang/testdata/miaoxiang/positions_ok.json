@@ -1,0 +1,1 @@
+{"code":200,"message":"success","data":{"availBalance":"12345.67","posList":[{"secCode":"600000","count":1000,"availCount":800},{"secCode":"000001","count":200,"availCount":300}]}}

@@ -109,7 +109,7 @@ internal/engine/
 2. **事务外校验**：契约状态/方向/额度初判、交易日历可用、连续竞价时段（`[09:30,11:30)`、`[13:00,14:57)`）、`tdx` 当前交易日 `Quote` + `SecurityMeta`。
 3. **账户锁内（`account.WithBroker`）**：账户 offline 时先单飞重登；失败 → 拒绝信号 `ACCOUNT_OFFLINE`（不建单、不扣次）。成功后券商 `Snapshot` + `Orders`（同标的同向 `OpenOnly`；行级 `unknown` 视为非终态阻断；`Complete=false`/查询失败 → `BROKER_UNAVAILABLE` fail-closed）。随后调用 `pricing.Plan`（传 `AccountLimits{Cash=可用资金, Sellable=可卖数量, OddLotSellAllowed=券商能力}`）得到 `OrderPlan` 或 `*Reject`（`SUSPENDED`/`LIMIT_UP_NO_CHASE`/`LIMIT_DOWN_NO_SELL`/`QUOTE_UNAVAILABLE`/`PRICE_OUT_OF_LIMIT`/`INVALID_QUANTITY`/`INSUFFICIENT_FUNDS`/`INSUFFICIENT_SELLABLE`/`QUOTE_UNAVAILABLE` 等）。
 4. **队列优先检查**：若该契约队列非空（`queue_status=queued`）：新信号按 `05` 处理（有在途且 `queue` → 入队尾；无在途但队列非空 → 新信号入队尾并触发队首出队，不插队；`reject` 且有在途 → 拒绝）。
-5. **受理事务（账户锁内短事务）**：锁序 `callers`（事件序号）→ `contracts` 行 → `orders/signals`；当前读重校验状态/方向/额度（`max_count`/`daily_max_count`/`max_days`，从 `orders` 当前读统计）/在途策略/队列状态；通过则插入 `signals(result=accepted)`、`orders(pending_submit, trade_date)`、`signal.accepted`、审计；入队则 `result=queued, queue_status=queued, queue_seq` + 事件；拒绝写 `signals(rejected, reason_code)` + 事件/审计，不建单不扣次。唯一键冲突回滚后回读原回执。
+5. **受理事务（账户锁内短事务）**：锁序 `pctm_callers`（事件序号）→ `pctm_contracts` 行 → `orders/signals`；当前读重校验状态/方向/额度（`max_count`/`daily_max_count`/`max_days`，从 `pctm_orders` 当前读统计）/在途策略/队列状态；通过则插入 `signals(result=accepted)`、`orders(pending_submit, trade_date)`、`signal.accepted`、审计；入队则 `result=queued, queue_status=queued, queue_seq` + 事件；拒绝写 `signals(rejected, reason_code)` + 事件/审计，不建单不扣次。唯一键冲突回滚后回读原回执。
 6. **提交券商（仍持账户锁、事务外）**：
    - **提交开始条件更新（短事务）**：`UPDATE orders SET submit_started_at=now WHERE order_id=? AND status='pending_submit' AND submit_started_at IS NULL`；影响 0 行（已被终止/到期取消或其它终结）→ 立即中止，不向券商发单。
    - 调用 `broker.Submit`：**在同一账户锁内使用独立 context（`context.WithoutCancel` + 提交超时默认 20s，不继承请求取消）**，校验→受理→提交→结果事务全程不释放账户锁（避免另一契约用旧快照通过校验双双下单）；结果事务写 `submit_ended_at` 并按下表推进：
@@ -136,7 +136,7 @@ internal/engine/
 
 ### 其他用例编排
 
-- **创建契约**：日历可用性 fail-closed（缺失/刷新失败拒绝创建，`CALENDAR_UNAVAILABLE`）；校验参数/幂等指纹/方向占用事务（`callers` 事件序号 + `contracts` + `contract_directions`）；`.BJ` 不支持 → 拒单。
+- **创建契约**：日历可用性 fail-closed（缺失/刷新失败拒绝创建，`CALENDAR_UNAVAILABLE`）；校验参数/幂等指纹/方向占用事务（`pctm_callers` 事件序号 + `pctm_contracts` + `pctm_contract_directions`）；`.BJ` 不支持 → 拒单。
 - **控制/恢复/终止/到期**：暂停/恢复/终止按 `04`；恢复时先复查 `unknown`（券商不可用返回 `BROKER_UNAVAILABLE`、契约不变）；到期/终止/日终按同一账户锁→短事务顺序。
 
 ### 调度与定时任务（单调度 goroutine + 有界 worker；分层节拍；DB 即事实）
@@ -156,8 +156,8 @@ internal/engine/
 ### 并发、幂等与崩溃一致性
 
 - 单实例 + MySQL 唯一约束/条件更新为最终防线；进程内不保存业务队列/定时状态为事实来源（DB 唯一事实，启动重建提示/按需查询）。
-- **锁序**：账户锁（`account`）→ `callers` 行（事件序号）→ `contracts` 行 → `orders/signals`；禁止持 DB 锁再等账户锁；提交开始用条件更新（`status=pending_submit AND submit_started_at IS NULL`）防止终止/到期后仍发单；结果事务与契约推进同事务。
-- 防重复：唯一键、队列条件更新、订单合法来源状态条件更新、`callers` 行锁分配事件序号；影响 0 行记审计/告警；提交开始/结果必达迁移影响 0 行告警。
+- **锁序**：账户锁（`account`）→ `pctm_callers` 行（事件序号）→ `pctm_contracts` 行 → `orders/signals`；禁止持 DB 锁再等账户锁；提交开始用条件更新（`status=pending_submit AND submit_started_at IS NULL`）防止终止/到期后仍发单；结果事务与契约推进同事务。
+- 防重复：唯一键、队列条件更新、订单合法来源状态条件更新、`pctm_callers` 行锁分配事件序号；影响 0 行记审计/告警；提交开始/结果必达迁移影响 0 行告警。
 - 防丢失：每个终态/恢复/控制/启动/扫描结束触发一次出队检查；定期扫描兜底；轮询单飞 + 退避；崩溃窗口由 DB 状态 + 启动恢复覆盖；worker 失败/panic 遗留的 `pending_submit` 由定期扫描回收 `canceled`。
 
 ### 拒绝原因码映射（与 07 对齐）

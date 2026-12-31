@@ -1,0 +1,247 @@
+package broker
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+type BrokerKind string
+
+const (
+	KindEMTL      BrokerKind = "emtl"
+	KindMiaoxiang BrokerKind = "miaoxiang"
+	KindFake      BrokerKind = "fake"
+)
+
+type Side string
+
+const (
+	SideBuy  Side = "buy"
+	SideSell Side = "sell"
+)
+
+type Symbol string
+
+type Qty int64
+type PriceCents int64
+
+type OrderStatus string
+
+const (
+	StatusPendingSubmit   OrderStatus = "pending_submit"
+	StatusSubmitted       OrderStatus = "submitted"
+	StatusPartiallyFilled OrderStatus = "partially_filled"
+	StatusFilled          OrderStatus = "filled"
+	StatusCanceled        OrderStatus = "canceled"
+	StatusRejected        OrderStatus = "rejected"
+	StatusUnknown         OrderStatus = "unknown"
+)
+
+func (s OrderStatus) Terminal() bool {
+	return s == StatusFilled || s == StatusCanceled || s == StatusRejected
+}
+
+func (s OrderStatus) Open() bool {
+	return s == StatusSubmitted || s == StatusPartiallyFilled || s == StatusUnknown || s == StatusPendingSubmit
+}
+
+type Capabilities struct {
+	HasSession           bool
+	OddLotSellAllowed    bool
+	CancelIsAsync        bool
+	OrderReportsComplete bool
+}
+
+type Credential struct {
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+	APIKey   string `json:"api_key,omitempty"`
+}
+
+func (c Credential) String() string   { return "***" }
+func (c Credential) GoString() string { return "***" }
+
+type LoginRequest struct {
+	Credential  Credential
+	MaxAttempts int
+}
+
+type RenewRequest struct {
+	MaxAttempts int
+}
+
+type SessionStatus string
+
+const (
+	SessionOnline  SessionStatus = "online"
+	SessionOffline SessionStatus = "offline"
+)
+
+type OfflineReason string
+
+const (
+	OfflineAuthFailed        OfflineReason = "auth_failed"
+	OfflineCaptchaFailed     OfflineReason = "captcha_failed"
+	OfflineNetwork           OfflineReason = "network"
+	OfflineRateLimited       OfflineReason = "rate_limited"
+	OfflineDecryptFailed     OfflineReason = "decrypt_failed"
+	OfflineConfigError       OfflineReason = "config_error"
+	OfflineSolverUnavailable OfflineReason = "solver_unavailable"
+)
+
+type SessionState struct {
+	Status        SessionStatus
+	OfflineReason OfflineReason
+	NextRetryAt   *time.Time
+}
+
+type ErrorKind string
+
+const (
+	ErrAuthFailed         ErrorKind = "AuthFailed"
+	ErrCaptchaFailed      ErrorKind = "CaptchaFailed"
+	ErrCaptchaUnavailable ErrorKind = "CaptchaUnavailable"
+	ErrSessionExpired     ErrorKind = "SessionExpired"
+	ErrRateLimited        ErrorKind = "RateLimited"
+	ErrInvalidInput       ErrorKind = "InvalidInput"
+	ErrDecode             ErrorKind = "Decode"
+	ErrTransport          ErrorKind = "Transport"
+	ErrBrokerAPI          ErrorKind = "BrokerAPI"
+	ErrCrypto             ErrorKind = "Crypto"
+	ErrUnsupported        ErrorKind = "Unsupported"
+	ErrOther              ErrorKind = "Other"
+)
+
+type BrokerError struct {
+	Kind          ErrorKind
+	MaybeSent     bool
+	RetryAfter    time.Duration
+	LoginAttempts int
+	RawSummary    string
+}
+
+func (e *BrokerError) Error() string {
+	msg := string(e.Kind)
+	if msg == "" {
+		msg = "BrokerError"
+	}
+	return fmt.Sprintf("broker error: %s", msg)
+}
+
+func (e *BrokerError) IsKind(k ErrorKind) bool { return e != nil && e.Kind == k }
+
+type OrderRef struct {
+	ID      string
+	ShortID string
+	Date    string
+	Symbol  Symbol
+}
+
+type OrderRequest struct {
+	Symbol     Symbol
+	Side       Side
+	Qty        Qty
+	PriceCents PriceCents
+	TradeDate  string // Beijing trade date YYYY-MM-DD
+}
+
+type SubmitOutcome string
+
+const (
+	SubmitAccepted SubmitOutcome = "accepted"
+	SubmitRejected SubmitOutcome = "rejected"
+)
+
+type SubmitResult struct {
+	Outcome      SubmitOutcome
+	Ref          OrderRef
+	RejectReason string
+	RawSummary   string
+}
+
+type CancelOutcome string
+
+const (
+	CancelSubmitted CancelOutcome = "submitted"
+	CancelRejected  CancelOutcome = "rejected"
+)
+
+type CancelResult struct {
+	Outcome      CancelOutcome
+	RejectReason string
+	RawSummary   string
+}
+
+type OrderQuery struct {
+	From     *time.Time
+	To       *time.Time
+	Symbol   Symbol
+	Ref      *OrderRef
+	OpenOnly bool
+	Limit    int
+}
+
+type TradeQuery struct {
+	From   *time.Time
+	To     *time.Time
+	Symbol Symbol
+	Ref    *OrderRef
+	Limit  int
+}
+
+type RemoteOrder struct {
+	Ref           OrderRef
+	Symbol        Symbol
+	Side          Side
+	Qty           Qty
+	FilledQty     Qty
+	AvgPriceCents *PriceCents
+	Status        OrderStatus
+	RawStatus     string
+	RejectReason  string
+	OrderTime     time.Time
+}
+
+type OrderList struct {
+	Items    []RemoteOrder
+	Complete bool
+}
+
+type RemoteFill struct {
+	Ref        OrderRef
+	TradeID    string
+	PriceCents PriceCents
+	Qty        Qty
+	TradedAt   time.Time
+}
+
+type TradeList struct {
+	Items    []RemoteFill
+	Complete bool
+}
+
+type AccountSnapshot struct {
+	CashCents  int64
+	Positions  []Position
+	ObservedAt time.Time
+}
+
+type Position struct {
+	Symbol      Symbol
+	TotalQty    Qty
+	SellableQty Qty
+}
+
+type Broker interface {
+	Kind() BrokerKind
+	Capabilities() Capabilities
+	Login(ctx context.Context, req LoginRequest) (SessionState, error)
+	Renew(ctx context.Context, req RenewRequest) (SessionState, error)
+	SessionState() SessionState
+	Snapshot(ctx context.Context) (AccountSnapshot, error)
+	Orders(ctx context.Context, q OrderQuery) (OrderList, error)
+	Trades(ctx context.Context, q TradeQuery) (TradeList, error)
+	Submit(ctx context.Context, req OrderRequest) (SubmitResult, error)
+	Cancel(ctx context.Context, ref OrderRef) (CancelResult, error)
+}

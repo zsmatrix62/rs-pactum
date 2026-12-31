@@ -1,0 +1,592 @@
+package tdx
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/zsmatrix62/rs-pactum/internal/market"
+)
+
+const defaultPort = 7709
+const defaultTimeout = 5 * time.Second
+
+// Clock is the injectable time source for observation timestamps.
+type Clock interface {
+	Now() time.Time
+}
+
+// Dialer is the injectable TCP connection factory used by tests or custom transports.
+type Dialer interface {
+	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// HandshakeMode selects which TDX setup commands run after connecting.
+type HandshakeMode int
+
+const (
+	// HandshakeDefault sends setup commands 1 and 2 (skip command 3).
+	HandshakeDefault HandshakeMode = iota
+	HandshakeNone
+	HandshakeCmd1Only
+	HandshakeFull
+)
+
+// Config configures a TDX client. Addresses take precedence over BaseURL and Host/Port.
+// BaseURL accepts "host:port", "host" (default port 7709), or "tcp://host:port".
+type Config struct {
+	Addresses []string
+	BaseURL   string
+	Host      string
+	Port      int
+	Timeout   time.Duration
+	Clock     Clock
+	Dialer    Dialer
+	Handshake HandshakeMode
+}
+
+type systemClock struct{}
+
+func (systemClock) Now() time.Time { return time.Now() }
+
+// Client is a TDX quote/security-info client implementing market.QuoteSource.
+type Client struct {
+	addresses []string
+	addrErr   error
+	timeout   time.Duration
+	clock     Clock
+	dialer    Dialer
+	handshake [][]byte
+
+	mu       sync.Mutex
+	conn     net.Conn
+	nextAddr int
+}
+
+// New constructs a TDX client. Invalid configuration is reported on first use.
+func New(cfg Config) *Client {
+	c := &Client{
+		clock:     cfg.Clock,
+		dialer:    cfg.Dialer,
+		timeout:   cfg.Timeout,
+		handshake: handshakeCommands(cfg.Handshake),
+	}
+	if c.clock == nil {
+		c.clock = systemClock{}
+	}
+	if c.dialer == nil {
+		c.dialer = &net.Dialer{}
+	}
+	if c.timeout <= 0 {
+		c.timeout = defaultTimeout
+	}
+	addrs, err := resolveAddresses(cfg)
+	if err != nil {
+		c.addrErr = err
+	} else {
+		c.addresses = addrs
+	}
+	return c
+}
+
+func resolveAddresses(cfg Config) ([]string, error) {
+	port := cfg.Port
+	if port <= 0 {
+		port = defaultPort
+	}
+	if port > 65535 {
+		return nil, fmt.Errorf("%w: invalid port %d", ErrConfig, port)
+	}
+	var raw []string
+	switch {
+	case len(cfg.Addresses) > 0:
+		raw = cfg.Addresses
+	case strings.TrimSpace(cfg.BaseURL) != "":
+		raw = []string{cfg.BaseURL}
+	case strings.TrimSpace(cfg.Host) != "":
+		if cfg.Port > 0 {
+			raw = []string{net.JoinHostPort(strings.Trim(cfg.Host, "[]"), strconv.Itoa(cfg.Port))}
+		} else {
+			raw = []string{cfg.Host}
+		}
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: no address configured (set addresses, base_url, or host)", ErrConfig)
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		addr, err := normalizeAddress(item, port)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, addr)
+	}
+	return out, nil
+}
+
+func normalizeAddress(raw string, defaultPort int) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("%w: empty address", ErrConfig)
+	}
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		scheme := strings.ToLower(s[:idx])
+		if scheme != "tcp" {
+			return "", fmt.Errorf("%w: unsupported scheme %q", ErrConfig, scheme)
+		}
+		s = s[idx+3:]
+	}
+	if s == "" || strings.ContainsAny(s, "/?#") {
+		return "", fmt.Errorf("%w: invalid address %q", ErrConfig, raw)
+	}
+	if host, p, err := net.SplitHostPort(s); err == nil {
+		if host == "" {
+			return "", fmt.Errorf("%w: missing host in %q", ErrConfig, raw)
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("%w: invalid port in %q", ErrConfig, raw)
+		}
+		return net.JoinHostPort(host, p), nil
+	}
+	if strings.Contains(s, ":") && !strings.HasPrefix(s, "[") {
+		return "", fmt.Errorf("%w: invalid address %q", ErrConfig, raw)
+	}
+	host := strings.Trim(s, "[]")
+	if host == "" {
+		return "", fmt.Errorf("%w: missing host in %q", ErrConfig, raw)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(defaultPort)), nil
+}
+
+func handshakeCommands(mode HandshakeMode) [][]byte {
+	switch mode {
+	case HandshakeNone:
+		return nil
+	case HandshakeCmd1Only:
+		return [][]byte{setupCmd1}
+	case HandshakeFull:
+		return [][]byte{setupCmd1, setupCmd2, setupCmd3}
+	default:
+		return [][]byte{setupCmd1, setupCmd2}
+	}
+}
+
+func (c *Client) ready() error {
+	if c.addrErr != nil {
+		return c.addrErr
+	}
+	if len(c.addresses) == 0 {
+		return fmt.Errorf("%w: no address configured", ErrConfig)
+	}
+	return nil
+}
+
+// Quote fetches a single security's real-time quote.
+func (c *Client) Quote(ctx context.Context, symbol string) (market.Quote, error) {
+	if err := c.ready(); err != nil {
+		return market.Quote{}, err
+	}
+	hdr, err := parseSymbol(symbol)
+	if err != nil {
+		return market.Quote{}, err
+	}
+	body, err := c.exchange(ctx, buildSecurityQuotesPacket(hdr.market, hdr.code), false)
+	if err != nil {
+		return market.Quote{}, err
+	}
+	recs, err := parseSecurityQuotes(body)
+	if err != nil {
+		return market.Quote{}, err
+	}
+	var rec *rawQuote
+	for i := range recs {
+		if recs[i].market == hdr.market && recs[i].code == hdr.code {
+			rec = &recs[i]
+			break
+		}
+	}
+	if rec == nil {
+		if len(recs) == 0 {
+			return market.Quote{}, fmt.Errorf("%w: quote response for %s is empty", ErrEmptyResponse, symbol)
+		}
+		return market.Quote{}, fmt.Errorf("%w: quote for %s missing from response", ErrNotFound, symbol)
+	}
+	if rec.priceRaw < 0 {
+		return market.Quote{}, fmt.Errorf("%w: negative last price for %s", ErrDecode, symbol)
+	}
+	suspended := false
+	switch {
+	case rec.priceRaw > 0:
+		suspended = false
+	case rec.lastCloseRaw > 0:
+		suspended = true
+	default:
+		return market.Quote{}, fmt.Errorf("%w: %s has no last price or previous close; cannot determine suspension", ErrMissingField, symbol)
+	}
+	scale := securityScale(hdr.market, hdr.code)
+	last, err := rawPriceToCents(rec.priceRaw, scale)
+	if err != nil {
+		return market.Quote{}, err
+	}
+	ask1, err := rawPriceToCents(rec.ask1Raw, scale)
+	if err != nil {
+		return market.Quote{}, err
+	}
+	bid1, err := rawPriceToCents(rec.bid1Raw, scale)
+	if err != nil {
+		return market.Quote{}, err
+	}
+	now := c.clock.Now()
+	return market.Quote{
+		Symbol:     symbol,
+		TradeDate:  market.BeijingDate(now),
+		Last:       last,
+		Ask1:       ask1,
+		Bid1:       bid1,
+		Suspended:  &suspended,
+		ObservedAt: now,
+	}, nil
+}
+
+// SecurityInfo fetches static security metadata (board/tick/ST/pre-close/name).
+func (c *Client) SecurityInfo(ctx context.Context, symbol string) (market.SecurityInfo, error) {
+	if err := c.ready(); err != nil {
+		return market.SecurityInfo{}, err
+	}
+	hdr, err := parseSymbol(symbol)
+	if err != nil {
+		return market.SecurityInfo{}, err
+	}
+	rec, err := c.findSecurity(ctx, hdr.market, hdr.code)
+	if err != nil {
+		return market.SecurityInfo{}, err
+	}
+	if rec.name == "" {
+		return market.SecurityInfo{}, fmt.Errorf("%w: security %s name is empty", ErrMissingField, symbol)
+	}
+	preClose := math.Round(rec.preClose * 100)
+	if math.IsNaN(preClose) || math.IsInf(preClose, 0) || preClose <= 0 || preClose > math.MaxInt64 {
+		return market.SecurityInfo{}, fmt.Errorf("%w: security %s has invalid previous close", ErrMissingField, symbol)
+	}
+	return market.SecurityInfo{
+		Symbol:        symbol,
+		Board:         boardFor(hdr.suffix, hdr.code),
+		TickCents:     tickCents(rec.decimalPoint),
+		IsST:          isSTName(rec.name),
+		PreCloseCents: int64(preClose),
+		Name:          rec.name,
+	}, nil
+}
+
+func (c *Client) findSecurity(ctx context.Context, mk uint8, code string) (rawSecurity, error) {
+	var start uint16
+	var prevSig string
+	for pages := 0; pages < 64; pages++ {
+		body, err := c.exchange(ctx, buildSecurityListPacket(mk, start), false)
+		if err != nil {
+			return rawSecurity{}, err
+		}
+		recs, err := parseSecurityList(body)
+		if err != nil {
+			return rawSecurity{}, err
+		}
+		for _, rec := range recs {
+			if rec.code == code {
+				return rec, nil
+			}
+		}
+		if len(recs) == 0 {
+			break
+		}
+		sig := fmt.Sprintf("%s:%s:%d", recs[0].code, recs[len(recs)-1].code, len(recs))
+		if pages > 0 && sig == prevSig {
+			break
+		}
+		prevSig = sig
+		next := int(start) + len(recs)
+		if next > math.MaxUint16 {
+			break
+		}
+		start = uint16(next)
+	}
+	return rawSecurity{}, fmt.Errorf("%w: security code %s not found in market %d list", ErrNotFound, code, mk)
+}
+
+type symbolHeader struct {
+	market uint8
+	suffix string
+	code   string
+}
+
+func parseSymbol(symbol string) (symbolHeader, error) {
+	if len(symbol) != 9 || symbol[6] != '.' {
+		return symbolHeader{}, fmt.Errorf("%w: %q must look like 600519.SH", ErrInvalidSymbol, symbol)
+	}
+	code := symbol[:6]
+	for i := 0; i < len(code); i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return symbolHeader{}, fmt.Errorf("%w: %q has non-digit code", ErrInvalidSymbol, symbol)
+		}
+	}
+	suffix := symbol[7:]
+	switch suffix {
+	case "SH":
+		return symbolHeader{market: marketSH, suffix: suffix, code: code}, nil
+	case "SZ":
+		return symbolHeader{market: marketSZ, suffix: suffix, code: code}, nil
+	case "BJ":
+		return symbolHeader{market: marketBJ, suffix: suffix, code: code}, nil
+	default:
+		return symbolHeader{}, fmt.Errorf("%w: %q has unsupported exchange suffix", ErrInvalidSymbol, symbol)
+	}
+}
+
+func boardFor(suffix, code string) market.Board {
+	switch suffix {
+	case "BJ":
+		return market.BoardBSE
+	case "SH":
+		if strings.HasPrefix(code, "688") || strings.HasPrefix(code, "689") {
+			return market.BoardSTAR
+		}
+		return market.BoardMain
+	case "SZ":
+		if strings.HasPrefix(code, "300") || strings.HasPrefix(code, "301") {
+			return market.BoardGEM
+		}
+		return market.BoardMain
+	default:
+		return market.BoardMain
+	}
+}
+
+func tickCents(decimalPoint uint8) int64 {
+	switch decimalPoint {
+	case 0:
+		return 100
+	case 1:
+		return 10
+	case 2:
+		return 1
+	default:
+		// Finer than 0.01 yuan (e.g. 0.001 for ETFs); not representable in integer
+		// cents, returned as 0 so pricing rejects with UNSUPPORTED_TICK_SIZE.
+		return 0
+	}
+}
+
+func isSTName(name string) bool {
+	return strings.Contains(strings.ToUpper(name), "ST")
+}
+
+func rawPriceToCents(raw, scale int64) (int64, error) {
+	if scale <= 0 {
+		return 0, fmt.Errorf("%w: invalid price scale %d", ErrDecode, scale)
+	}
+	if scale == 100 {
+		return raw, nil
+	}
+	if raw > math.MaxInt64/100 || raw < math.MinInt64/100 {
+		return 0, fmt.Errorf("%w: price overflow", ErrDecode)
+	}
+	n := raw * 100
+	if n >= 0 {
+		return (n + scale/2) / scale, nil
+	}
+	return -((-n + scale/2) / scale), nil
+}
+
+func (c *Client) exchange(ctx context.Context, packet []byte, allowEmpty bool) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, ctxError(err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var lastErr error
+	if c.conn != nil {
+		body, err := c.roundTrip(ctx, c.conn, packet, allowEmpty)
+		if err == nil {
+			return body, nil
+		}
+		c.closeConn()
+		if isFramingError(err) {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctxError(ctx.Err())
+		}
+		lastErr = err
+	}
+	for i := 0; i < len(c.addresses); i++ {
+		addr := c.addresses[c.nextAddr]
+		c.nextAddr = (c.nextAddr + 1) % len(c.addresses)
+		conn, err := c.dial(ctx, addr)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, ctxError(ctx.Err())
+			}
+			continue
+		}
+		c.conn = conn
+		body, err := c.roundTrip(ctx, conn, packet, allowEmpty)
+		if err == nil {
+			return body, nil
+		}
+		c.closeConn()
+		if isFramingError(err) {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctxError(ctx.Err())
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("%w: no tdx server available", ErrDial)
+	}
+	return nil, lastErr
+}
+
+func (c *Client) closeConn() {
+	if c.conn != nil {
+		_ = c.conn.Close()
+		c.conn = nil
+	}
+}
+
+// Close closes the active server connection, if any.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		return nil
+	}
+	err := c.conn.Close()
+	c.conn = nil
+	return err
+}
+
+func (c *Client) dial(ctx context.Context, addr string) (net.Conn, error) {
+	conn, err := c.dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctxError(ctx.Err())
+		}
+		return nil, fmt.Errorf("%w: %s: %w", ErrDial, addr, err)
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	for _, cmd := range c.handshake {
+		if _, err := c.roundTrip(ctx, conn, cmd, true); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+	return conn, nil
+}
+
+func (c *Client) roundTrip(ctx context.Context, conn net.Conn, packet []byte, allowEmpty bool) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ctxError(err)
+	}
+	deadline := time.Now().Add(c.timeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, fmt.Errorf("%w: set deadline: %v", ErrDisconnected, err)
+	}
+	fired := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		close(fired)
+	})
+	defer func() {
+		if !stop() {
+			<-fired
+		}
+	}()
+
+	if err := writeFull(conn, packet); err != nil {
+		return nil, mapNetError(ctx, "write request", err)
+	}
+	header := make([]byte, responseHeaderSize)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		return nil, mapNetError(ctx, "read response header", err)
+	}
+	zipSize := int(binary.LittleEndian.Uint16(header[12:14]))
+	unzipSize := int(binary.LittleEndian.Uint16(header[14:16]))
+	if zipSize > maxFrameBytes {
+		return nil, fmt.Errorf("%w: response frame too large: %d", ErrDecode, zipSize)
+	}
+	body := make([]byte, zipSize)
+	if zipSize > 0 {
+		if _, err := io.ReadFull(conn, body); err != nil {
+			return nil, mapNetError(ctx, "read response body", err)
+		}
+	}
+	if len(body) == 0 && !allowEmpty {
+		return nil, ErrEmptyResponse
+	}
+	if zipSize != unzipSize {
+		out, err := decompress(body)
+		if err != nil {
+			return nil, err
+		}
+		body = out
+	}
+	return body, nil
+}
+
+func writeFull(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func isFramingError(err error) bool {
+	return errors.Is(err, ErrDecode) || errors.Is(err, ErrDecompress) || errors.Is(err, ErrEmptyResponse)
+}
+
+func ctxError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrTimeout, err)
+	}
+	return err
+}
+
+func mapNetError(ctx context.Context, op string, err error) error {
+	if ctx.Err() != nil {
+		return ctxError(ctx.Err())
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return fmt.Errorf("%w: %s", ErrTimeout, op)
+	}
+	return fmt.Errorf("%w: %s: %v", ErrDisconnected, op, err)
+}
+
+var _ market.QuoteSource = (*Client)(nil)

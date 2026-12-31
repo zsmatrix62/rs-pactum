@@ -47,7 +47,7 @@
 - **控制与队列**：`pause_reason` 派生（`user`/`unknown`/`both`）、`unknown` 优先于额度用尽、`paused` 保留队列/恢复续跑、`completed`/`expired`/`terminated` 丢弃排队记 `signal.dropped`；队列出队触发（委托终态/恢复/启动/扫描）与有队列时优先出队、新信号不插队。
 - **数量/价格/证券**：板块手数规则、零股（妙想 `odd_lot_sell_allowed=false` 拒绝）、`amount` 折算取整/不足拒绝、`limit` 只校验涨跌停范围、仅 `opponent` 需要盘口、`market_protection` 受板块价格笼子与涨跌停交集、非 0.01 价位证券拒绝。
 - **API/账户细节**：开户失败 422 不建账户、重开失败不动旧密文/会话、妙想 Key 无效/限频/网络错误分类、凭据不回显、创建 201/重放 200（终态/重启后仍返回原契约）、排队信号重复返回原 queued 回执、错误码与 `reason_code` 映射、事件 `data` 字段、越权过滤 404。
-- **审计**：审计快照字段（行情/计算/券商校验/请求响应摘要）落 `audit_logs`、永久保留、不含凭据/密文/会话；16KB 截断保留必保字段并标 `truncated`。
+- **审计**：审计快照字段（行情/计算/券商校验/请求响应摘要）落 `pctm_audit_logs`、永久保留、不含凭据/密文/会话；16KB 截断保留必保字段并标 `truncated`。
 - **安全**：凭据密文/AAD/密钥轮换与重加密、解密失败账户 offline、身份指纹/盲索引、登录失败总预算/冷却/防锁号、429 限流与 Retry-After、canary 哨兵测试（日志/错误/审计/事件不含凭据/密文/Authorization/API Key）。
 - **跨调用方隔离**：账户/契约/订单/事件越权 404、过滤参数越权 404。
 - **契约控制**：pause/resume/terminate 与在途/排队/unknown 的竞态；`unknown` 暂停不随 `valid_until`/`max_days` 自动结束；恢复复查顺序。

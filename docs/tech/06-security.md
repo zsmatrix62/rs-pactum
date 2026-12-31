@@ -18,7 +18,7 @@
   - **默认/生产仅文件**：`PACTUM_MASTER_KEYS_FILE`（默认 `/etc/pactum/keys/master.keys`）与指纹密钥文件 `PACTUM_FINGERPRINT_KEYS_FILE`（默认 `/etc/pactum/keys/fingerprint.keys`）；文件格式每行 `key_id=<base64(32 字节)>`（支持多版本），忽略空行/`#` 注释。启动强制校验：以 `O_NOFOLLOW` 打开后用**同一 fd fstat** 检查（防 TOCTOU）：必须是**普通文件**、属主为**运行用户 euid**（不以 root 运行时拒绝 root 属主文件；root 仅用于交付后 chown）、权限 ≤0600（组/其他无权限）；`key_id` 1..32、`[a-z0-9_-]`、无重复；每个密钥恰好 32 字节。
   - 默认写入 `key_id`：`keys.encryption_default_key_id` / `keys.fingerprint_default_key_id`（config），必须存在于对应密钥环；轮换先加新 key 并切换默认再重启加载。
   - 环境变量 `PACTUM_MASTER_KEY_<keyid>` 仅允许**本地开发/测试**（`mode=dev`；`keyid` 仅 `[a-z0-9_]+` 以适配环境变量名），会出现在 `/proc/self/environ`；生产默认 `mode=prod` 检测到即拒绝启动；KMS/信封加密预留 `KeyProvider` 接口（`Encrypt/Decrypt`），单实例**不引 KMS SDK**。
-  - 密钥永不入库、不进 `schema_migrations`/审计/日志、不随 mysqldump 备份；`key_id` 列使用二进制排序规则（与密钥环查找精确一致）。
+  - 密钥永不入库、不进 `pctm_schema_migrations`/审计/日志、不随 mysqldump 备份；`key_id` 列使用二进制排序规则（与密钥环查找精确一致）。
 - **启动/失败边界**：
   - **拒绝启动**（配置/全局错误）：主密钥文件缺失/格式错/无任何密钥；指纹密钥缺失；无法连接 MySQL 或连接参数断言失败。
   - **账户级离线**（数据错误）：某行 `key_id` 不在密钥环、GCM 校验失败、明文缺字段 → 仅该账户 `offline` + `offline_reason=decrypt_failed`、`next_retry_at=NULL`，**不自动重试**，其他账户正常；直到凭据更新（重开重新加密为当前 `key_id`）或密钥补齐（密钥文件无热加载，**需重启进程**加载）。
@@ -29,9 +29,9 @@
 - 身份值：EMTL = 用户名；妙想 = API Key。**两者都经 HMAC 后只存指纹**（用户名的明文也不入库）。
 - **HMAC-SHA256(指纹密钥, domain_sep + "\x00" + broker_type + "\x00" + 身份值)**；独立指纹密钥环与加密密钥完全分离（不同文件/变量/前缀如 `fp_` vs `enc_`）；`accounts.identity_fingerprint_key_id` 记录所用指纹密钥 id；域分隔防跨 broker 冲突。
 - **指纹密钥只增不删**：轮换只加新 key 并切换 `keys.fingerprint_default_key_id`（新开户默认）；已有身份不重算（改唯一键/归属）；旧指纹密钥永久保留（否则无法识别重开与跨调用方冲突）。
-- 查重/重开匹配：用指纹密钥环中的**全部 key（新+保留旧）**依次计算指纹并查 `accounts`（命中即同一账户；新开户写入配置默认 key 的 key_id）；因此旧 key 不能删。跨调用方同身份→`409 ACCOUNT_CONFLICT`。
+- 查重/重开匹配：用指纹密钥环中的**全部 key（新+保留旧）**依次计算指纹并查 `pctm_accounts`（命中即同一账户；新开户写入配置默认 key 的 key_id）；因此旧 key 不能删。跨调用方同身份→`409 ACCOUNT_CONFLICT`。
 - 指纹只存 `BINARY(32)`；唯一键 `(broker_type, identity_fingerprint)` 保证跨调用方冲突检测。
-- 缺失处置统一：**无任何指纹密钥，或 `accounts` 中引用的任一 `identity_fingerprint_key_id` 不在密钥环 → 拒绝启动**（fail-closed 健康检查）；绝不静默生成新指纹。
+- 缺失处置统一：**无任何指纹密钥，或 `pctm_accounts` 中引用的任一 `identity_fingerprint_key_id` 不在密钥环 → 拒绝启动**（fail-closed 健康检查）；绝不静默生成新指纹。
 - 残留风险：指纹密钥泄漏后，EMTL 用户名可被离线字典枚举（密钥为高熵随机值，保护密钥即保护指纹）。
 
 ## API Key 与鉴权（`internal/api`）
@@ -59,7 +59,7 @@
 ## 敏感数据、日志与审计
 
 - `Credential` 实现 `String()/GoString()/slog.LogValuer` 返回 `***`；错误包装用固定文案，不透传底层报文/凭据；审计/事件不含凭据/密文/会话/API Key。
-- **slog 脱敏**：自定义 `ReplaceAttr`/`Handler` 包装；敏感键集合（`authorization`/`api_key`/`apikey`/`password`/`credentials`/`token`/`cookie` 等）统一 `[REDACTED]`；访问日志只记 method、path（剔除或脱敏 query）、status、耗时、`caller_id`、`request_id`，不记录 body/header；`account_secrets` 行结构不实现明文日志。
+- **slog 脱敏**：自定义 `ReplaceAttr`/`Handler` 包装；敏感键集合（`authorization`/`api_key`/`apikey`/`password`/`credentials`/`token`/`cookie` 等）统一 `[REDACTED]`；访问日志只记 method、path（剔除或脱敏 query）、status、耗时、`caller_id`、`request_id`，不记录 body/header；`pctm_account_secrets` 行结构不实现明文日志。
 - **错误映射集中**：typed error → `{code,message,details}`；仅 `VALIDATION_ERROR` 带字段路径；内部错误固定 `"internal error"`；不暴露 SQL/券商原始文本/凭据；券商认证失败 `422 ACCOUNT_LOGIN_FAILED`、上游失败 `503 BROKER_UNAVAILABLE`、限流 `429 RATE_LIMITED`（+Retry-After）、请求体超限 `413 PAYLOAD_TOO_LARGE`（已补入 07）。
 - **审计**：`contract.AuditKind` + 类型化 payload（不用 `map[string]any`），只对白名单安全字段输出；写库前经 `RedactAudit`；单条 >16KB 按字段优先级截断（**必保拒因/证券/券商状态/关键 ID**，仍为合法 JSON）并置 `truncated=true`（`audit_logs.truncated` 列）；请求/响应摘要必须剔除 `validate_key`/Cookie/API Key/Authorization；永不包含凭据/密文/会话。
 - **panic/recover**：HTTP 中间件与**所有后台 goroutine/worker/调度/续期循环**顶层均设 recover；recover 只记录 panic 类型、堆栈、request_id，**不记录 `panic(v)` 原值/请求体/头**（防 canary 经 panic 泄漏）；worker 单任务 panic 记录后继续/调度器按受控退化，DB 为事实来源可重试；HTTP 返回 `500 INTERNAL_ERROR`。

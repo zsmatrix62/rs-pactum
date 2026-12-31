@@ -69,7 +69,7 @@ cmd      → 全部
 - **`engine` 保持一个包**：内部按文件分（`signal.go`/`order.go`/`queue.go`/`scan.go`/`recover.go`/`control.go`/`calendar.go`），不拆 `queue`/`scanner`/`recovery` 包。
 - 不建独立的 `domain`/`dto`/`port` 层；接口留在使用方包内。
 - `store` 初期不拆 `store/mysql`；`account` 暂不拆 `crypto`（密钥方案定了再抽）；审计写库属于 `store`，日志用 `slog`，不建独立 audit 包。
-- **store 领域事务方法不复制业务规则**：方法内部负责锁顺序（`callers`→`contracts`→`orders/signals`）、当前读与事务写入；状态/额度/方向等判定由 `contract` 纯函数 + `engine` 在锁内给定（store 接收判定/写入计划或回调执行），保持规则唯一事实来源。
+- **store 领域事务方法不复制业务规则**：方法内部负责锁顺序（`pctm_callers`→`pctm_contracts`→`orders/signals`）、当前读与事务写入；状态/额度/方向等判定由 `contract` 纯函数 + `engine` 在锁内给定（store 接收判定/写入计划或回调执行），保持规则唯一事实来源。
 - 测试实现：`internal/broker/fake`、`internal/market/fake`、`internal/clock` 假时钟供单测/集成/回放共用；`internal/testkit` 仅测试辅助；根 `testdata/` 放 EMTL/妙想响应样本、`requirements.json` 与 `replay/` 回放夹具。
 
 ### 强类型与泛型约定（Go）

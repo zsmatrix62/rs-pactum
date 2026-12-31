@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "scenario_id": "basic_buy",
+  "contract": {
+    "client_contract_id": "replay-basic-buy",
+    "type": "buy",
+    "symbol": "600519.SH",
+    "quantity": {"unit": "shares", "value": 100},
+    "valid_until": "2026-12-31T15:00:00+08:00",
+    "price": {"mode": "limit", "limit_price": 1650.00}
+  },
+  "signal": {"signal_id": "replay-sig-1", "kind": "buy"},
+  "expect": {"signal_result": "accepted", "contract_status": "completed", "order_status": "submitted"}
+}

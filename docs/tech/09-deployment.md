@@ -82,6 +82,7 @@ WantedBy=multi-user.target
 | `http.route_timeouts` | 普通 15s、登录/开户 60s、信号 30s（API 路由级；超时 `504`；券商调用超时 `503`） |
 | `http.rate_limit` | 调用方 60 req/min burst 20；events 桶 600 req/min；IP/登录桶可配；内存表容量默认 10k + TTL（06） |
 | `engine.submit_timeout` / `engine.*` | 提交 20s（`WithoutCancel`）；扫描 5s、unknown 只读核对 15s、盯单 1s、calendar 08:30/5m 退避、登录预算 N=5/M=20/冷却 1m–15m（硬锁持久化）、`pending_submit` 回收 60s、`Renew` 7200s |
+| `brokers` | `emtl.base_url`（默认 `https://jywg.18.cn`）/ `miaoxiang.base_url`（默认 `https://mkapi2.dfcfs.com/finskillshub`）与超时；不配置任何券商凭据 |
 | `data_sources` | `tdx` / `fuyao` 地址/超时；fuyao API Key 来自 `fuyao_api_key_file`（不进日志）；密钥缺失为配置错误启动拒绝；网络/401/5xx 为运行时日历 fail-closed |
 | `ocr` | `mode: off/unix/http`（默认 off）、`socket`（目录 0750/socket 0600）、`url`（回环 HTTP 或 HTTPS）、`timeout` 默认 3s（1–5s）、`token_file`（0600，远程 HTTPS 必填）、`max_inflight` 默认 2；sidecar 协议见 `10-ocr.md`；未配置/不可用允许启动（EMTL `config_error` 或 `solver_unavailable`，不耗预算；妙想不受影响） |
 | `audit` / `log` | 审计 16KB 上限；日志级别 info、JSON 到 stderr、时间 UTC |
@@ -106,14 +107,14 @@ WantedBy=multi-user.target
 
 ## 数据库与迁移
 
-- MySQL ≥8.0.17；**每条新连接**（DSN 会话参数 + 连接初始化 SET，含池内新连接）设置并启动断言：`time_zone='+00:00'`、会话 `READ-COMMITTED`、`innodb_lock_wait_timeout=5`、严格 `sql_mode`（05 列表）；不符拒绝启动。主机 OS 与 DB 均 UTC；二进制 `import _ "time/tzdata"` 保证北京时间计算不依赖宿主 tzdata；连接池 20/10/5m/1m；事务 ctx 10s（> 锁等待 5s）。
+- MySQL ≥8.0.17；数据库可与其他项目共享，所有本服务表使用 `pctm_` 前缀（含 `pctm_schema_migrations`）；账号授权与最小权限按其实际数据库名配置，DSN 可从运维既有 Python 后端配置复用（仅放私有配置文件，不入库/不提交）。**每条新连接**（DSN 会话参数 + 连接初始化 SET，含池内新连接）设置并启动断言：`time_zone='+00:00'`、会话 `READ-COMMITTED`、`innodb_lock_wait_timeout=5`、严格 `sql_mode`（05 列表）；不符拒绝启动。主机 OS 与 DB 均 UTC；二进制 `import _ "time/tzdata"` 保证北京时间计算不依赖宿主 tzdata；连接池 20/10/5m/1m；事务 ctx 10s（> 锁等待 5s）。
 - 精确最小权限：
-  - `pactum_app`：`SELECT, INSERT, UPDATE, DELETE ON pactum.*`（`DELETE` 用于终态删除 `contract_directions`）；禁 DDL/FILE/SUPER/PROCESS。
-  - `pactum_migrate`：`CREATE, ALTER, DROP, INDEX ON pactum.*` + `SELECT, INSERT, UPDATE, DELETE ON pactum.schema_migrations`；禁 FILE/SUPER/GRANT。
+  - `pactum_app`：`SELECT, INSERT, UPDATE, DELETE ON pactum.*`（`DELETE` 用于终态删除 `pctm_contract_directions`）；禁 DDL/FILE/SUPER/PROCESS。
+  - `pactum_migrate`：`CREATE, ALTER, DROP, INDEX ON pactum.*` + `SELECT, INSERT, UPDATE, DELETE ON pactum.pctm_schema_migrations`；禁 FILE/SUPER/GRANT。
   - `pactum_backup`：`SELECT, LOCK TABLES, RELOAD, REPLICATION CLIENT, PROCESS`（按 `mysqldump --single-transaction --source-data=2` 最小集验证；只读，禁写）。
   - CI/运维负向验证：app 执行 DDL 被拒、migrate 不能 FILE/SUPER、backup 不能写入。
 - **迁移只向前、无 down**：发布前先备份 → `pactum migrate --dry-run`（校验版本/全部 checksum/待执行计划/权限）→ 正式 `pactum migrate`（迁移锁串行，按编号执行，失败即停）。`0001` 为 `IF NOT EXISTS` 多表例外，后续每文件一个 DDL。
-- **半迁移人工修复**：`schema_migrations` 记录与 DDL 非原子（DDL 隐式提交）。失败后：① 停应用/迁移，先备份当前库；② 对照 `--dry-run` 的版本/checksum 与 `SHOW CREATE TABLE/SHOW INDEX` 判断失败文件 DDL 是否已生效；③ 未生效 → 恢复备份或人工补执行（仅评价幂等 DDL）；已生效未记录 → 核对表结构与 checksum 一致后在 `schema_migrations` 补记该版本（checksum 用 dry-run 值）；④ 无法判定 → 恢复备份；**禁止盲目重跑非幂等 DDL**；修复过程记录变更单。
+- **半迁移人工修复**：`pctm_schema_migrations` 记录与 DDL 非原子（DDL 隐式提交）。失败后：① 停应用/迁移，先备份当前库；② 对照 `--dry-run` 的版本/checksum 与 `SHOW CREATE TABLE/SHOW INDEX` 判断失败文件 DDL 是否已生效；③ 未生效 → 恢复备份或人工补执行（仅评价幂等 DDL）；已生效未记录 → 核对表结构与 checksum 一致后在 `pctm_schema_migrations` 补记该版本（checksum 用 dry-run 值）；④ 无法判定 → 恢复备份；**禁止盲目重跑非幂等 DDL**；修复过程记录变更单。
 - `serve` 绝不自动迁移；旧二进制不得连新 schema；版本落后/超前/已应用 checksum 不符均拒绝启动（退出 78）。
 
 ## 密钥与凭据运维
@@ -128,7 +129,7 @@ WantedBy=multi-user.target
 - **日志**：生产 `slog` JSON 到 stderr，journald 采集；开发可文本。字段固定 `ts`(UTC ISO8601)/`level`/`msg`/`component`，按需 `request_id/caller_id/account_key/contract_id/order_id`；访问日志记 `method/path`(去敏感 query)/`status`/`duration_ms`/`caller_id`/`request_id`。禁止 body/header/Authorization/凭据/密文/会话/`validate_key`；`ReplaceAttr` 脱敏 + canary；DSN/连接错误在构造处脱敏（不输出密码/完整 DSN）。journald 持久化与限额/轮转由系统配置（`SystemMaxUse`、`RateLimitBurst` 等，注意限流可能丢日志）；应用不自行轮转。
 - **Metrics**：第一版不引入 Prometheus 依赖、不新增 `/metrics` 端点；用日志、`/readyz`、只读 SQL 与外部探针。未来若引入须鉴权且仅低基数指标（`http_requests_total{route,status}`、`orders_total{state}`、`unknown_orders`、`accounts_offline`、`job_last_success_timestamp{job}`、`audit_write_failures_total`）；`caller_id/account_key/contract_id/order_id/symbol` 只进日志不做标签。
 - **告警（触发源→阈值）**：进程退出/重启循环（systemd failures/3 次内）；`/readyz` 503 持续 ≥1m；DB 不可用/锁连接丢失/连接池耗尽（连接数 >80% 或连接失败日志）；连续登录失败/出现 `auth_failed`/硬锁；出现 `unknown` 委托（**>0 立即告警**）；NTP 偏移 >1s（chrony/chronyc tracking）；日历刷新失败/缺失；**OCR solver 连续失败/熔断 open >1m/`config_error` 出现/p95 >2s 持续 5m**；审计写失败或后台任务连续失败（>3× 周期）；磁盘/日志使用率 >80%；备份失败/备份年龄 >26h/binlog 归档滞后 >5m/证书到期 <14d；队列/事件积压持续增长。
-- 账户状态：`GET /v1/accounts/{account_key}` 返回 07 定义的 Account 对象（不含 `offline_reason`/预算/硬锁细节）；诊断用 journald、审计表、只读 SQL 查 `accounts`（含 `login_locked_at`）/`account_secrets(key_id,updated_at)`；**不新增暴露凭据/预算/密文的接口，不手工改库**。登录失败硬锁由显式重开凭据解除，运维不能绕过。
+- 账户状态：`GET /v1/accounts/{account_key}` 返回 07 定义的 Account 对象（不含 `offline_reason`/预算/硬锁细节）；诊断用 journald、审计表、只读 SQL 查 `pctm_accounts`（含 `login_locked_at`）/`account_secrets(key_id,updated_at)`；**不新增暴露凭据/预算/密文的接口，不手工改库**。登录失败硬锁由显式重开凭据解除，运维不能绕过。
 - 时间：主机 UTC、MySQL `+00:00`、应用内嵌 tzdata；NTP/chrony 强制同步。发现偏移 >1s：先停流量或由调用方暂停契约 → 校正 NTP → 核对时间戳/委托状态后再恢复；不手工跳时/重放。
 
 ## 发布、升级与回滚
@@ -144,9 +145,9 @@ WantedBy=multi-user.target
 
 - **备份配置**：应用库开启 binlog（`log_bin`、`binlog_format=ROW`，保留至少覆盖全量间隔+余量，如 `binlog_expire_logs_seconds` ≥14 天），**binlog 持续异地归档**并监控归档失败/滞后；备份账号用 `--defaults-extra-file=/etc/pactum/backup.cnf`（0600，禁止命令行 `-p`）：
   `mysqldump --defaults-extra-file=/etc/pactum/backup.cnf --single-transaction --source-data=2 --set-gtid-purged=OFF --databases pactum > pactum_full.sql`；`--source-data=2` 记录 binlog 文件/位点（或备份前 `SHOW MASTER STATUS`）。
-- **范围/保留**：全表（含 `schema_migrations`、`accounts`、`account_secrets`、契约/方向/委托/成交/信号/事件/审计/日历）；每日全量保留 14 天 + 每周周备 8 周；备份加密后异地存放；**密钥文件独立加密备份、与库备份分开保管**；监控备份失败/年龄/binlog 归档延迟。
+- **范围/保留**：全表（含 `pctm_schema_migrations`、`pctm_accounts`、`pctm_account_secrets`、契约/方向/委托/成交/信号/事件/审计/日历）；每日全量保留 14 天 + 每周周备 8 周；备份加密后异地存放；**密钥文件独立加密备份、与库备份分开保管**；监控备份失败/年龄/binlog 归档延迟。
 - **目标**：RPO ≤5 分钟（依赖 binlog 归档滞后 ≤5m；若未部署 binlog 归档则明确 RPO=24h）；RTO 1–2 小时。
-- **恢复步骤**：停应用 → 恢复最近全量备份 → 用 `mysqlbinlog --start-position=<全量位点> --stop-datetime=<目标时间>` 回放 binlog（PITR）→ 校验 `schema_migrations` 全部 checksum、每表行数及无外键引用一致性（accounts↔account_secrets 一一对应；contracts→accounts；contract_directions→contracts；orders→contracts/accounts；signals→contracts；fills→orders；events/audit 关键 ID 可回查）→ 部署匹配二进制 → 启动并核对账户、在途委托、事件、审计、队列、`unknown` 收敛。
+- **恢复步骤**：停应用 → 恢复最近全量备份 → 用 `mysqlbinlog --start-position=<全量位点> --stop-datetime=<目标时间>` 回放 binlog（PITR）→ 校验 `pctm_schema_migrations` 全部 checksum、每表行数及无外键引用一致性（accounts↔account_secrets 一一对应；contracts→accounts；contract_directions→contracts；orders→contracts/accounts；signals→contracts；fills→orders；events/audit 关键 ID 可回查）→ 部署匹配二进制 → 启动并核对账户、在途委托、事件、审计、队列、`unknown` 收敛。
 - **密钥保留**：旧加密 key 自最后一份含旧密文备份起保留 ≥ 最长备份保留期（8 周）+ 恢复演练周期；指纹密钥永久保留；旧备份解密必须演练验证。
 - **演练**：每月（至少每季度）在隔离环境（**非 CI**，严禁将生产备份恢复到 CI）执行全量恢复 + binlog PITR + 旧密钥解密 + RTO 计时并留档；可用合成/测试数据做常规演练，生产备份演练在隔离受控环境进行。
 
@@ -170,5 +171,5 @@ WantedBy=multi-user.target
 ## 安全运维
 
 - 专用非 root 用户运行；密钥文件 pactum 属主/0600/普通文件/拒符号链接；生产密钥只走文件（env 仅 dev 且 prod 拒绝）；DB 账号最小权限并做负向验证；默认只监听回环，明文仅回环，非回环强制 TLS。
-- `audit_logs`/事件永久保留并纳入备份；NTP/chrony 同步；出网白名单（券商/行情/日历/DB/NTP/备份/OCR/更新源/DNS）；日志/审计/备份不含 Authorization、API Key、密文、会话；运维命令不打印密钥与 DSN 密码。
+- `pctm_audit_logs`/事件永久保留并纳入备份；NTP/chrony 同步；出网白名单（券商/行情/日历/DB/NTP/备份/OCR/更新源/DNS）；日志/审计/备份不含 Authorization、API Key、密文、会话；运维命令不打印密钥与 DSN 密码。
 - 密钥生成/轮换/备份恢复、调用方 Key 轮换建议双人复核并记录变更单；依赖升级小批次评审（`go mod verify`/`govulncheck`）后走备份、演练与发布窗口。

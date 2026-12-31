@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "scenarios": [
+    {"id": "basic_buy", "priority": "P0", "file": "basic_buy.json", "refs": ["REQ-ENGINE-STATE", "REQ-API"]}
+  ]
+}
