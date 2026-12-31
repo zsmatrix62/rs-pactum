@@ -1,1 +1,123 @@
-# EMTL 券商实现
+# EMTL 券商实现（`internal/broker/emtl`）
+
+> 状态：已确认（2026-12-31，经团队审查修订）
+
+## 定位与边界
+
+- Go 版 EMTL 协议库：接口函数、输入参数、返回数据结构、结果/错误分类与 `emtl-rs/crates/core` 一致，只做 Go 生态适配（`context`/`net/http`/命名/类型）。
+- 不移植：`emtl-rs` 的 HTTP server / CLI；`FileSerializer` 文件会话（**会话仅内存**，重启由 `account` 解密凭据重登）；`abbrs` 字段词典（样本放 `testdata/`）。
+- 不搬 `redshift-x adapters/emtl.rs` 的业务逻辑：凭据落盘、`live_trading_enabled` 只读开关、交互式登录、定时续期/重试状态、认领表、`AdapterState`、指标、`serde_json::Value` 透传；这些归 `account`/`engine`/`store`。
+- 强类型优先：内部行结构用命名类型（`OrderRow`/`TradeRow`/`AssetRow`/`PositionRow`、`StringLike`、枚举），响应包引用泛型 `Response[T]`；禁止 `any`/`map[string]any` 透传到 `broker` 或引擎层。
+- 标准类型、`broker.Broker` 接口与能力字段定义以 `01-project-layout.md` 为准，本文只写 EMTL 侧实现与映射。
+
+## 文件划分
+
+| Go 文件 | 对应 `emtl-rs/crates/core/src` | 处理 |
+|---|---|---|
+| `endpoints.go` | `endpoints.rs` | 1:1 移植 `Tag`/`Endpoints`/URL/`BASE_HEADERS`；base 可配置（测试假站点/反向代理）；`Host`/`Origin` 头默认 `jywg.18.cn`，配置 base 时随 base 生成（显式差异见下） |
+| `error.go` | `error.rs` | 1:1 移植 `Error{Kind,Message,StatusCode,Response}` + `ErrorKind`；去掉 `Serializer` 类错误 |
+| `security.go` | `security.rs` | 1:1 移植校验函数；补 `ParseSymbol`（`.SH` 且首位 `6`→`HA`；`.SZ` 且首位 `0/3`→`SA`；其它含 `.BJ`/不匹配→`InvalidInput`） |
+| `utils.go` | `utils.rs` | 1:1 移植 RSA PKCS#1 v1.5 加密、`FormatFloat`（整数值保留 `.0`，对齐 Rust Debug）、`IsTruthy`/`AsIntLike`/`RandomUnit`；去掉 `password_hash`；价格/金额解析用**精确十进制字符串→分**，不经浮点往返 |
+| `outcome.go` | `outcome.rs` | 1:1 移植 `OrderOutcome`、`CancelOutcome`、`FromResponse`、`NeedsDateLookup`、`FillDateFromOrders`（多候选行为见下） |
+| `captcha.go` | `captcha.rs` | `CaptchaSolver` 接口 + `FixedCodeSolver`/`UnavailableSolver` + sidecar 客户端（Unix socket/HTTP，见 `10-ocr.md`）；空/无效识别结果不提交券商按失败换图；solver 运行中不可用/超时返回 `CaptchaUnavailable`；未配置 solver 登录返回 `InvalidInput` 不重试 |
+| `client.go` | `client.rs` | 逻辑 1:1 移植 `ClientConfig`/`EmtClient`；async/reqwest→同步方法带 `context.Context` + `net/http`；cookie jar 用 `net/http/cookiejar`；去掉环境变量回落与 `QueryAbbrs`；请求/登录/OCR 均有可配置 `ctx` 超时 |
+| `client_manager.go` | `client_manager.rs` | 纯内存 `map[accountKey]*Client` + 每用户互斥/epoch；无文件序列化；`Invalidate` 仅清内存 |
+| `models.go` | 新增 | 强类型上游行：`OrderRow`（`Wtrq/Wtbh/Wtsj/Zqdm/Mmlb/Wtsl/Wtzt/Cjsl/Cjjg/Cdbz...`）、`TradeRow`（`Wtrq/Wtbh/Zqdm/Cjbh/Cjsl/Cjjg/Cjsj/Cjsj2...`）、`AssetRow`、`PositionRow`；`Response[T]{Status,Message,Errcode,Count,Data []T}`；数字字符串用 `StringLike` 精确解析 |
+| `adapter.go` | 新增 | 实现 `broker.Broker` 的薄映射（不做业务判断），见下 |
+
+## 核心类型与函数
+
+- `Client`：`New(Config)`、`Login(ctx,user,pass)`、`LoginWithDuration(ctx,user,pass,min)`、`CheckSession(ctx)`、`Query(ctx,Tag,Form)`、`QueryRaw`、`QueryOrders`、`QueryTrades`、`QueryAssetAndPosition`、`QueryCreditAssetAndPosition`、`QueryHistoryOrders/Trades`、`QueryFundsFlow`、`CreateOrder/CreateOrderOutcome`、`CancelOrder/CancelOrderOutcome`、`ValidateKey`、`Username`；低层保留 `emtl-rs` 同名函数（含 `query_something_with_retry`），**但适配器使用未自动重试的原始函数**（重登/重试归 `account`，见下）。
+- `FormData`：有序 `[]Field`（提交顺序固定），保留默认表单 `qqhs=100&dwc=`、历史表单 `qqhs/dwc/st/et`。
+- `OrderOutcome.FromResponse`：成功仅认 `Status==0` 或 `retcode==0` 且能解析到委托号；`Wtrq/Wtbh` 从 `Data[0]` 或顶层取；`DateConfirmed = OrderDate != ""`，`OrderID = Wtrq_Wtbh` 仅两者都有时拼接。
+  - **非成功明确拒单**（`Status=-1`、`retcode=-1`、`Errcode!=0`、缺 `Status/retcode` 等）→ `OrderOutcome{Success:false, Message}` → `SubmitResult.Rejected`，**不重试、不置 unknown**（此判断在下单响应解析阶段完成，不经过通用 `check_resp` 转成 `Api` 错误，不靠错误文案）。
+  - 成功响应但缺 `Wtbh`（无委托号）→ `Decode` 且 `MaybeSent=true`（券商可能已受理）→ 引擎置 `unknown`。
+- `CancelOutcome.FromResponse`：失败关键字优先（`失败/错误/无法/不能/未成功/已成交/不存在/部分成交后撤单/fail/error/invalid/unsuccessful`）；成功认 `已提交/成功/success`；空串失败；`未成功` 等含“成功”的失败文案必须先在失败分支匹配。
+- 错误映射：`Captcha`→`CaptchaFailed`；`LoginFailed`→`CaptchaFailed`（见下）；solver 客户端 `ErrTransient`/熔断或 0 次真实提交下无效输出耗尽→`CaptchaUnavailable`；已有真实提交后周期耗尽→`CaptchaFailed`（保留 `LoginAttempts`）；`ErrUnavailable`→`InvalidInput`；`Session`→`SessionExpired`；HTTP 非 200 / `Api`→`BrokerAPI`（HTTP 429→`RateLimited`）；`Transport`→`Transport`；`Decode`→`Decode`；`InvalidInput`→`InvalidInput`；`Crypto`→`Crypto`；`Unsupported`→`Unsupported`；其余→`Other`。不使用未用到的 `IsRetryable` 导出。
+
+## 登录、会话、重登、续期与 OCR
+
+- 登录流程同 `emtl-rs`：验证码图 → OCR → POST `/Login/Authentication`（`userId`、RSA base64 密码、`randNumber`、`identifyCode`、`duration=180`、`authCode=""`、`type="Z"` 等表单 + 头）→ GET `/Trade/Buy` 提取 `em_validatekey`；空 `validate_key` 判失败。
+- 登录重试：每次 Login 最多 8 个验证码换图周期、间隔可注入（默认 300ms）；**实际发往券商的 POST 次数受 `LoginRequest.MaxAttempts`（1..8，account 按剩余 N/M 预算截断）限制**。solver 未配置/`UnavailableSolver` → `InvalidInput`（`config_error`）；sidecar 超时/不可用/协议错/熔断 → 立即中止本次 Login，`CaptchaUnavailable`（`MaybeSent=false`，`LoginAttempts` 回报已实际提交次数）；图片无效/识别码为空或非法 → 不提交、换图且不耗登录预算，连续 3 次无效输出或 0 次提交耗尽周期 → `CaptchaUnavailable`；`Transport` 立即返回。
+- **`LoginFailed` 归类**：上游验证码错与密码错返回同一报文，**无法区分、不靠文案分类**；`LoginFailed` 统一映射为 `CaptchaFailed`（可退避重试）；EMTL 客户端每次尝试内部最多 8 次。`AuthFailed` 仅用于本地凭据缺失/非法等可明确判定情形；**所有真实发往券商的登录 POST 尝试**（每次验证码换图/密码尝试均计 1 次，`CaptchaFailed`/`LoginFailed` 合计）共享 `account` 的全局身份失败预算（见 `06-security.md`）：达 N 进入指数冷却，达硬上限 M 停止自动重试、置 `offline_reason=auth_failed` 并持久化硬锁，需下游重开更新凭据；适配器须在登录错误中通过 **`LoginAttempts` 回报实际提交次数**（内部循环不能只报 1 次总失败）。**solver 未配置/不可用/输出无效且未提交**不产生真实尝试，不计预算；运行中 solver 不可用走 `CaptchaUnavailable`/`solver_unavailable` 暂态退避，不得写成 `auth_failed` 或 `config_error`（未配置除外）。
+- 会话：服务端 `duration=180` 分钟；客户端不本地计时过期；`Status=-2`（会话过期）由适配器映射 `SessionExpired, MaybeSent=false` 上抛；**`account` 在账户锁内单飞 `LoginWithDuration`/`Renew` 后重试一次**（下单同样最多重发一次，因 `-2` 明确未受理；其他 `Transport`/`Decode`/HTTP 非 200 不重发）；第二次仍 `-2` 返回 `SessionExpired, MaybeSent=false`；**收到 `-2`/重登失败/认证失败时清空内存 `validate_key` 并同步 `account` 状态**；网络/超时/断连**不判会话失效、不删会话**。
+- `CheckSession`：是一次 **`QueryAssetAndPosition` 资产持仓查询**（非轻量探测），仅 `SessionExpired` 触发重登；`Transport`/`Api`/`Decode` 返回错误、保留会话、按退避重试。
+- **主动续期**：`account` 通过 `clock` 定时调用 `Renew`（默认间隔 2 小时 / 7200s，可配置，早于 180 分钟会话）；`Renew` 调 `CheckSession`，仅 `SessionExpired` 时用内存凭据 `LoginWithDuration(180)`；续期失败按上条处理（网络失败不判失效、不删会话、退避重试）；续期与业务调用都在 account 账户锁/单飞内，并受同一登录失败预算约束。
+- **OCR**：`CaptchaSolver.Solve(ctx, image []byte) (string, error)`；空识别结果按失败换图；`FixedCodeSolver` 供测试/固定码；默认部署方提供实现，不把重型 OCR 依赖编进二进制；详细实现单独讨论（`10-ocr.md`）。
+
+## 适配器映射（`broker.Broker`）
+
+| Broker 方法 | emtl-rs 调用 | 映射要点 |
+|---|---|---|
+| `Login` | `Login(user, pass)` | `LoginRequest.Credential` 的 `Username`/`Password`（由 account 解密传入，仅内存/不日志）；按 `MaxAttempts` 截断实际 POST 次数；成功后 `SessionState{Status: online}`；错误按上分类并通过 `BrokerError.LoginAttempts` **回报实际提交次数**（供 account 计入预算/硬锁；未提交 solver 故障为 0 或仅已提交部分） |
+| `Renew` | `CheckSession`，必要时 `LoginWithDuration(180)` | `RenewRequest.MaxAttempts` 传给触发重登的内部循环并截断实际提交次数；同一内存凭据来源；`SessionState` 由 adapter/`account` 同步 |
+| `SessionState` | 本地 `validate_key` 是否非空 | 不做网络探测；`OfflineReason/NextRetryAt` 由 `account` 维护 |
+| `Snapshot` | `QueryAssetAndPosition`（不用会吞错的 `UnifiedAssetsAndPositions`） | `Kyzj`→`CashCents`（可用资金；负值→`Decode`）；`Zqsl`→`TotalQty`；`Kysl` 优先、缺失回退 `Sssl`→`SellableQty`（clamp 到 Total）；**空持仓/零资金是合法值**；缺必填字段/格式错才 `Decode` |
+| `Orders` | 当日 `QueryOrders`；区间 `QueryHistoryOrders` | 见「查询与截断」 |
+| `Trades` | `QueryTrades` / `QueryHistoryTrades` | `Cjbh`→`TradeID`；`Cjjg`（回退 `Wtjg`）→`PriceCents`；`Cjsl`→`Qty`；`Cjrq + Cjsj`（缺回退 `Cjsj2`，北京）→`TradedAt` |
+| `Submit` | `CreateOrderOutcome`（原始函数） | `Side`→`B/S`；`symbol` 映射见`ParseSymbol`；`PriceCents`→元字符串；`Qty`→`amount` |
+| `Cancel` | `CancelOrderOutcome` | `OrderRef` 需 `ShortID+Date` 或可解析的 `ID=Wtrq_Wtbh`（两者都有须一致）；否则 `InvalidInput, MaybeSent=false`；`order_str = Date + "_" + ShortID` |
+
+### 委托号、结果与状态
+
+- 下单：`SubmitResult{Accepted, Ref}` 或 `SubmitResult{Rejected, RejectReason}`；`OrderRef.ID = Wtrq_Wtbh`、`ShortID = Wtbh`、`Date = Wtrq`、`Symbol`。
+- **`Wtbh` 回查多候选**：`date_confirmed=true` 直接填完整 Ref；仅 `Wtbh` 时沿用 `emtl-rs` 回查一次当日委托，但仅**恰好 1 条**同号命中才补 `Wtrq`；0 条或多条都不补，返回 `Accepted + Ref{ShortID, Symbol}`；引擎记 `submitted + broker_order_no`，后续通过 `Orders` 查询补齐 `Date/ID`（同样仅唯一命中才补）；收盘前仍不齐 → 引擎转 `unknown`。该「多条不补齐」是对 `emtl-rs` `FillDateFromOrders` 取首条行为的显式差异（按 `05` 安全要求）。
+- 撤单：`CancelOutcome.Success=true` → `CancelResult{Outcome: Submitted}`（异步，仅表示请求已提交）；失败关键字 → `CancelResult{Outcome: Rejected, RejectReason}`；空文本判失败。
+- **`Wtzt` 状态归一化**：`已成/已成交/全部成交`→`filled`；`部成/部分成交`→`partially_filled`；`已撤/已撤销`→`canceled`；`废单/已废单/拒单/已拒绝`→`rejected`（`RejectReason=Bzxx`，无则原文）；`已报/已提交`→`submitted`；**无法识别的 `Wtzt` → 该行 `Status=unknown`、保留 `RawStatus`，不猜测终态**（不因此把整个查询置 `Complete=false`；逐条语义见下）。`RawStatus` 始终保留原文。
+- 成交：`Cjbh`→`TradeID`，引擎按 `(order_id, trade_id)` 去重累加；**任何无法解析/被跳过的行（缺 `Cjbh`、`Wtbh`/`Wtrq`、数量/价格/时间非法）→ 该行跳过并置该次 `Complete=false`**（fail-closed）。
+
+### 查询与截断（`Orders` 与 `Trades` 同规则）
+
+- 当日委托/成交：`qqhs=100`（无分页）；去重后返回；任一条数 ≥ `Limit` 或 ≥100 → `Complete=false`；适配器内做 `Symbol`/`OpenOnly`/`Ref` 过滤（过滤不改变 `Complete` 与原始条数截断判断）。**已知限制：单日超过 100 条时当日查询会长期 `Complete=false`（接口无分页）；引擎 fail-closed。**
+- `Ref` 查无：**仅当本次结果未截断（`Complete=true`）才可解读为“无此单”**；如果截断（`Complete=false`），不得推出未提交/不存在。
+- 历史：`From/To` 为北京日期闭区间（格式归一 `YYYY-MM-DD`，忽略非零点）；只填一个 → `InvalidInput`；按上游 730 天限制**从新到旧顺序逐段**、窗口不重叠（730 天切窗参考 `redshift-x` 适配器逻辑，非 `emtl-rs` 内置）；`len == qqhs` 即 `Complete=false`；某段失败整体返回错误（不做部分结果，fail-closed）。`Limit` 默认 100、上限 1000（超过按 1000 处理）。
+- 响应包验证：`Errcode!=0`、`Count > len(Data)`、空/非 JSON 响应 → 错误或 `Complete=false`（不得当空成功/完整结果）。
+- 跨日归属按 `Wtrq`+`Wtbh`（`Wtbh` 跨日复用，不能仅按 `Wtbh` 跨日匹配）；`Trades` 同样支持 `From/To/Ref/Symbol/Limit/Complete`。
+- 适配器契约：只保证字段精确（`Symbol/Side/Qty/PriceCents/OrderTime/Ref/RawStatus`）与 `Complete` 语义；`unknown` 认领、候选匹配、收盘核对、风险校验由引擎按 `05` 执行，适配器不推断日期/不猜状态。
+
+### 未知状态与 Complete 的引擎消费语义
+
+- 行级 `Status=unknown`（未知 `Wtzt`）：保留原状态；用于**同向非终态委托校验时视为非终态（阻止信号）**；用于个单盯单/收盘核对的判定时无法确认 → 该委托按 `04`/`05` 保持未知/转 `unknown`（契约 `paused`）；用于认领候选时可作为匹配候选，但认领后仍未知、不自动解除暂停。
+- 列表级 `Complete=false`（截断/解析跳过/上游不完整）：引擎视为本次查询失败（fail-closed）——不用于风控放行、不做认领、不更新成交/状态；重试或按 `04`/`05` 转 `unknown`。
+
+## 错误模型与 MaybeSent
+
+| 情况 | 结果 | MaybeSent | 引擎/04 处理 |
+|---|---|---|---|
+| `Submit` 明确拒单（`Status=-1`/`retcode=-1`/`Errcode!=0`） | `SubmitResult.Rejected` + `RejectReason` | — | 委托 `rejected`（不重试、不 unknown） |
+| `Submit` 成功但缺委托号 | `Decode` error | `true` | 委托 `unknown`、契约 `paused` |
+| `Submit` 发送后 `Transport`/`Decode`/HTTP 非 200/429/5xx | `Transport`/`Decode`/`RateLimited`/`BrokerAPI` error | `true` | 委托 `unknown`、契约 `paused`，不重发 |
+| `Submit` 收到 `Status=-2` | `SessionExpired` | `false` | `account` 单飞重登后重发一次；第二次仍 `-2` 或重登失败 → 委托 `rejected`（明确未受理），不 unknown |
+| `Submit` 发送前 `InvalidInput`（含 `.BJ`/格式非法） | `InvalidInput` error | `false` | 委托 `rejected`，不重发；次数按创建即扣 |
+| `Submit/Cancel` 重登后遇 `Transport`/`Decode`/非 200 | 相应 error | `true` | 同发送后不确定：`unknown` / 先查状态 |
+| 查询类错误（任何） | 相应 error | 不涉及 | fail-closed，不用于风控/认领/更新 |
+| `Cancel` 明确拒绝（失败关键字） | `CancelResult.Rejected` + 原因 | — | 记录；委托保持原状态，继续盯单/查询 |
+| `Cancel` 成功 | `CancelResult.Submitted` | — | 仅表示请求已提交，轮询到终态 |
+| `Cancel` 发送后 `Transport`/`Decode`/非 200 | 相应 error | `true` | 引擎先查询委托状态，按 `05` 收敛，不直接当未发送 |
+
+- `RateLimited` 仅 HTTP 429（可取则带 `RetryAfter`，否则 `account` 退避）；EMTL 无内置限频/退避。
+- 能力：`Capabilities{HasSession:true, OddLotSellAllowed:true, CancelIsAsync:true, OrderReportsComplete:true}`；不设 `price_modes`、`HasClientOrderID`、交互式登录、只读开关。
+
+### 北交所（`.BJ`）说明
+
+- `emtl-rs` / 现有代码只映射 `.SH`（`HA`）与 `.SZ`（`SA`）；`.BJ` 不支持：`ParseSymbol` 返回 `InvalidInput`（`MaybeSent=false`），引擎按拒单处理（`07` 的 `reason_code` 可新增 `UNSUPPORTED_SYMBOL`，只增不改）。建议在创建/信号校验阶段按券商能力提前拒绝，避免创建后才拒绝（实现阶段补）。
+
+## 与 emtl-rs / redshift-x 的差异与不搬项
+
+- 差异（显式记录）：`Wtbh` 回查多候选不补齐（emtl-rs 取首条）；新增 `CaptchaSolver` 接口注入；主动续期由 account/clock 定时触发；`LoginFailed` 映射 `CaptchaFailed` + 账户登录失败上限；`CheckSession` 仅 `SessionExpired` 触发重登（网络/API/Decode 保留会话）；base 可配置时 `Host/Origin` 随 base 生成；`-2` 重登重试由 account 单飞执行（低层保留 emtl-rs 同名函数但适配器不自动重试）。
+- 不搬：`StoredLogin`/凭据落盘与 reload、`live_trading_enabled`、交互式登录 `LoginChallenge`、`renew_gate`/`next_renew_attempt`、`uncertain_intents`/`intent_orders` 认领表、`AdapterState`/`replace_client`、`AccountMetrics`、`serde_json::Value` 透传到通用层。
+- 保留并强类型化：`map_order_status`、`remote_order_from_row`、`fill_from_row`、资产/持仓解析、历史切窗逻辑。
+
+## 测试策略
+
+- **契约测试**（把 `emtl-rs` 测试函数内联样本提取到 `testdata/emtl/` + 假 transport，不连真实网络/实盘）：
+  1. 下单：仅 `Wtbh`（回查命中 1 条/0 条/多条同号）、带 `Wtrq`、`Status:-1`、`retcode:-1`、`Errcode!=0`、`Data[0]`/顶层两种结构、成功缺委托号、HTTP 429/5xx；
+  2. 撤单中文：`已提交`/`成功`/`失败`/`未成功`/`已成交无法撤销`/`部分成交后撤单`/空文本/英文 `success/fail`；`OrderRef` 仅 ID/日期不一致/缺失；
+  3. `Wtzt` 全表 + `Bzxx` + 未识别值（`Status=unknown`、`RawStatus`）；成交 `Wtrq/Cjbh/Cjjg/Cjsl/Cjrq/Cjsj/Cjsj2` 多笔/缺 `Cjbh`/缺 `Wtbh`（`Complete=false`）/价格回退 `Wtjg`；三位小数价位解析；
+  4. 资产：`Kyzj`、负资金、缺字段、空持仓/零资金合法、`Kysl` 空回退 `Sssl`、持仓 clamp；`Response.Count > len(Data)`；
+  5. 历史切窗：跨 730 天、闰日、方向新→旧、窗口不重叠、单端缺失、反向区间；达到 Limit/`qqhs` → `Complete=false`；某窗失败整体失败；
+  6. 错误：`Status=-2` 首登重试成功/仍失败、`Transport`、`Decode`、`Captcha`、`LoginFailed` 耗尽、连续登录失败达上限、HTTP 429、非 JSON 文本；逐项断言 `BrokerError{Kind, MaybeSent}`；`CheckSession` 遇 Transport/Api/Decode 保留会话；
+  7. 登录表单字段/头/正则、验证码无会话 cookie、无 `validatekey` 不隐式登录、并发 `-2` 只触发一次 account 重登、一次重试后仍失败不重试、cookie 写入/读取、可注入的 OCR 重试 sleep；
+  8. `FormatFloat`、RSA 密文长度 128/明文 117 字节边界、`ctx` 超时；
+  9. 编译期契约：`var _ broker.Broker = (*Adapter)(nil)`。
+- 真实 EMTL 网络测试加 `integration` build tag，不进 CI、不碰实盘；OCR 单测用 `FixedCodeSolver`。

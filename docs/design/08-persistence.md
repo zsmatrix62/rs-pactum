@@ -9,8 +9,8 @@
 - **全部永久保留**：`callers` / `accounts` / `account_secrets` / `trading_calendar` / `contracts` / `contract_directions` / `orders` / `fills` / `signals` / `events` / `audit_logs` 不清理；已处理 `signal_id` 去重永久有效；审计永久保留。
 - 状态变化与对应的事件、审计在**同一事务**写入；状态落盘后再对外返回/提交券商（提交券商在事务外，见 `05`）。
 - **锁顺序**：写事件的事务统一按 `callers`（事件序号行）→ `contracts` → `orders` / `signals` 顺序加锁，避免死锁。
-- **标识列排序规则**：`caller_id` / `signal_id` / `client_contract_id` / `broker_order_id` 等标识列与唯一键使用**二进制排序规则**（如 `utf8mb4_bin`），保证大小写敏感（见 `03`）。
-- 妙想的资产/持仓/委托查询在风控与 `unknown` 认领路径必须强制刷新（绕过其 2s TTL 缓存），并与提交/撤单在同一账户串行锁内。
+- **标识列排序规则**：`caller_id` / `signal_id` / `client_contract_id` / `broker_order_id` 等标识列与唯一键使用**二进制排序规则**（如实现用 `utf8mb4_0900_bin`，要求 MySQL ≥8.0.17），保证大小写敏感（见 `03`）。
+- 妙想的资产/持仓/委托查询 Go 版无查询缓存、始终直查最新，并与提交/撤单在同一账户串行锁内。
 - 不落盘：券商会话、账户在线/离线运行态、行情缓存、进程内锁。凭据只以密文存储（见 `06`）。
 
 ## 表结构
@@ -20,7 +20,7 @@
 | 字段 | 说明 |
 |---|---|
 | `caller_id` PK | 调用方 ID |
-| `api_key_hash` UNIQUE | API Key 的哈希（只存哈希，不存明文） |
+| `api_key_hash` UNIQUE | API Key 的哈希（只存哈希，不存明文；带哈希算法版本，默认 SHA-256） |
 | `last_event_seq` | 调用方事件序号计数（事件游标分配用，见 `events`） |
 | `created_at` / `updated_at` | 时间 |
 
@@ -43,10 +43,12 @@
 | `identity_fingerprint` | 账户身份指纹：EMTL=用户名；妙想=API Key 的带密钥不可逆指纹 |
 | `identity_fingerprint_key_id` | 指纹密钥版本（与加密密钥分开；轮换不得改变已有账户身份，或指纹密钥固定专用） |
 | `client_account_id` | 下游别名（调用方内唯一，可更新） |
+| `login_failed_attempts` | 连续真实登录尝试失败计数（每次验证码换图/密码尝试均计 1；登录成功清零） |
+| `login_locked_at` | 登录失败硬上限命中时间（非空即停止自动重试；重开凭据成功清零解除） |
 | `created_at` / `updated_at` | 时间 |
 
 - 唯一约束：`(broker_type, identity_fingerprint)`（全局，跨调用方冲突检测）；`(caller_id, client_account_id)`（同调用方别名唯一）。
-- 账户 `online/offline` 状态不落库：重启后一律 `offline`，自动登录成功后为 `online`。
+- 账户 `online/offline` 运行态不落库：重启后一律 `offline`，自动登录成功后为 `online`；但**登录失败硬锁持久化**（`login_failed_attempts`/`login_locked_at`），重启后 `login_locked_at` 非空账户保持 `offline/auth_failed`、不自动重登。
 
 ### `account_secrets`（凭据密文，独立表）
 
@@ -108,6 +110,7 @@
 | `broker_order_id` | 券商委托号（EMTL `Wtrq_Wtbh`；妙想 `id`），可为 `null` |
 | `broker_order_no` / `broker_order_date` | 拆分的 `Wtbh` / `Wtrq`（EMTL） |
 | `broker_raw_status` / `reject_reason` | 券商原始状态、拒绝原因 |
+| `cancel_last_attempt_at` | 最近一次发送撤单请求的时间（判重/冷却；撤单无幂等键） |
 | `submit_started_at` / `submit_ended_at` | 提交尝试时间窗（`unknown` 认领候选匹配）：提交券商前写开始、返回/超时后写结束；崩溃缺失结束时上界按 `submit_started_at + 提交超时上限` 计算；**是否已提交券商以 `submit_started_at` 非空判定**，未落库的 `pending_submit` 在终止/到期/启动时直接 `canceled`、不认领 |
 | `created_at` / `submitted_at` / `updated_at` | 时间 |
 
@@ -190,7 +193,7 @@
 | 排队出队 | 锁 `callers` 行取事件序号 → 锁契约行 → 取队首 `signals(queue_seq)` → 复核状态/额度/有效期 → 成功：插入订单、`queue_status=processed`、`order_id`、写 `signal.accepted` 等事件；失败：`queue_status=rejected`（或 `dropped`）；写事件/审计 |
 | 提交尝试 | 提交券商前：更新 `orders.submit_started_at` + 审计（落库后再发请求）；返回/超时后：更新 `submit_ended_at`（与结果更新同事务） |
 | 委托提交结果 | 锁 `callers` 行取事件序号 → 锁契约行 → 按合法来源状态条件更新 `orders`（绑定 `broker_order_id` / `submitted` / `rejected` / `unknown`）→ 若额度耗尽转 `completed`（删方向占用、丢弃排队）；若 `unknown` 则 `active → paused`（存在 `unknown` 委托，`paused_by_user` 不变）→ 事件/审计；提交券商在事务外 |
-| 盯单/成交 | 锁 `callers` 行取事件序号 → 锁 `orders` 行 → 插入 `fills`（去重）+ 条件更新 `orders` 状态/成交量 + 事件/审计 |
+| 盯单/成交 | 锁 `callers` 行取事件序号 → 锁契约行（可能置 `unknown→paused`/释放方向/清队列）→ 锁 `orders` 行 → 插入 `fills`（去重）+ 条件更新 `orders` 状态/成交量 + 事件/审计 |
 | 契约状态变化 | 锁 `callers` 行取事件序号 → 锁契约行 → 更新 `contracts` 状态（用户暂停写/清 `paused_by_user`；`unknown` 暂停由存在 `unknown` 委托推导；终态写 `ended_at`、删 `contract_directions`）+ 清队列（`queue_status=dropped`）+ 事件/审计 |
 | 账户开户/重开 | 插入/更新 `accounts` + `account_secrets`（密文/key_id）+ 审计；登录成功后才写；写库失败不替换内存会话；凭据/会话不进事件 |
 | 账户核对触发 | 账户重开/重登成功：按 `05` 核对/认领该账户在途委托；置 `unknown` 时同事务把契约 `active → paused`；不自动解除 `paused` |
@@ -205,7 +208,7 @@
 ## 启动、扫描与到期
 
 - **启动顺序**：
-  1. 读回运行所需状态：`callers`、`accounts`、`account_secrets`、`trading_calendar`、`contracts`、`contract_directions`、**非终态委托**、**排队信号**；`events` / `audit_logs` / `fills` 历史不加载到内存（按需查询）；所有账户标 `offline`；
+  1. 启动读取运行所需状态（按账户/扫描查询 `callers`、`accounts`、`account_secrets`、`trading_calendar`、`contracts`、`contract_directions`、非终态委托、排队信号；不常驻内存，`events`/`audit_logs`/`fills` 历史按需查询）；所有账户标 `offline`；
   2. 解密凭据自动登录（失败保持 `offline` 退避重试，**不立即把委托改 `unknown`**）；
   3. 登录成功后按 `05` 核对/认领在途委托（已写 `submit_started_at` 的 `pending_submit` / 未绑定 / `unknown`）；未写 `submit_started_at` 的直接置 `canceled`、不认领；能判定更新委托；无法判定 → `unknown`，同事务把契约 `active → paused`；不自动解除 `paused`；
   4. 到期/日终扫描：无 `unknown` 委托且 `valid_until` 已过 → `expired`；达到 `max_days` 且最后执行日已收盘 → `completed`；过期排队信号 → `dropped`；均写事件/审计并释放方向占用。账户 `offline` 或存在未核对的已发出委托时延后到核对之后。

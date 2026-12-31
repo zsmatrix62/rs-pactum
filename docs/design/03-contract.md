@@ -96,7 +96,7 @@
 
 - 同账户 + 同标的下，所有 `active` / `paused`（含因 `unknown` 暂停）契约声明的 `directions` 两两不得有交集；`completed` / `expired` / `terminated` 即释放占用（遗留未终态委托由 `05` 的同向委托校验拦截）。
 - 创建新契约时按方向集合检查：冲突 → HTTP 409 `DIRECTION_CONFLICT`（带冲突方向与现有 `contract_id`），不落库。
-- 幂等重放（`client_contract_id` 指纹相同）先于冲突检查，重放不重新占位。
+- 幂等重放（`client_contract_id` 指纹相同）先于冲突检查，重放不重新占用方向。
 - 方向占用与契约落库在同一事务写入（每个方向一行，数据库唯一约束 `(account_key, symbol, direction)` 保证并发创建互斥，不靠进程内锁）；创建时不查询券商委托。
 - 第一版只有单方向类型，行为等价于原来的「同方向唯一、买卖可并存」。
 
@@ -145,7 +145,7 @@ POST /contracts/{repeat_sell_contract_id}/signals
 
 所有契约与信号字段都在 `internal/contract` 里做严格解析与校验，HTTP 层只做映射与鉴权。
 
-- **严格解码**：拒绝未知字段、字段类型不匹配、缺必填字段、`null`；不做静默类型转换（如字符串转数字）；枚举区分大小写、精确匹配。
+- **严格解码**：拒绝未知字段、**重复键**、字段类型不匹配、缺必填字段、**请求中的 `null`**（可选字段用省略表达，不接受 null；响应可空字段可输出 null）；不做静默类型转换；字段名区分大小写精确匹配（不依赖 `encoding/json` 大小写不敏感映射）；枚举区分大小写、精确匹配；嵌套判别式（`params`/`price`/`slippage`）按 `(type,type_version)`/`mode`/`type` 逐层校验并给精确字段路径。
 - **错误可定位**：校验失败返回字段路径 + 原因 + 错误码；校验不过时不落库、不产生任何动作。
 - **单处定义**：类型与校验只在 `internal/contract` 定义，其他包不重复定义、不放松校验。
 - 创建契约与发信号均以交易日历可用为前提（缺失/刷新失败时拒绝，见 `05`）。
@@ -156,7 +156,7 @@ POST /contracts/{repeat_sell_contract_id}/signals
 | `client_contract_id` | 必填字符串；1–64 字符；仅 `[A-Za-z0-9._:-]` |
 | `type` | 必填枚举：`buy` / `sell` / `repeat_buy` / `repeat_sell` |
 | `account_key` | 必填字符串；必须存在且属于当前调用方 |
-| `symbol` | 必填字符串；`^[0-9]{6}\.(SH\|SZ\|BJ)$`；能转换为东财 market code |
+| `symbol` | 必填字符串；`^[0-9]{6}\.(SH\|SZ\|BJ)$`；能转换为东财 market code；第一版两个券商适配器仅支持 `.SH/.SZ`，`.BJ` 在创建/信号校验被拒（HTTP 创建 400 字段错误 / 信号 `UNSUPPORTED_SYMBOL`） |
 | `quantity` | 必填对象 `{unit, value}`；`unit` ∈ `shares` / `amount`；`value` 为正整数；`shares` 为股数（执行前再校验合法手数/零股），`amount` 单位为分（按本次保护限价折算股数并按该证券申报数量规则向下取整） |
 | `valid_until` | 必填；RFC3339 带时区时间戳；解析后必须晚于创建时间 |
 | `price` | 必填对象；`mode` 枚举精确匹配：`limit` 必须且只能带正数 `limit_price`（最多 2 位小数）；`opponent` 必须带 `slippage`（`type: none` 不带值；`bps` 带 1–2000 的 `value`；`amount_cents` 带 1–1,000,000 的 `value`，单位分）；`market_protection` 不带额外参数 |

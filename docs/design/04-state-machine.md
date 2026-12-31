@@ -38,6 +38,7 @@
 - `unknown` 优先于额度用尽：在途委托进入 `unknown` 且恰好是最后一次额度时，契约先进入 `paused`，不进入 `completed`；恢复并复查后再按额度决定是否进入 `completed`。
 - `unknown` 后的恢复：若契约存在 `unknown` 委托，下游调用恢复时先向券商复查该笔委托；能判定（终态/未终态）则按顺序判断：`valid_until` 已过 → `expired`；否则额度已用尽或 `max_days` 已到且最后执行日已结束 → `completed`；否则回 `active`（在途委托仍占在途名额）。仍无法判定（含券商查无此单）则拒绝恢复并返回原因，契约保持 `paused`，下游只能等待或终止。
 - `unknown` 委托不退回已扣次数（按「受理创建即扣」保守处理）。
+- 提交前回收的 `pending_submit`（未写 `submit_started_at`）置 `canceled`：不提交、计次不退，写 `order.canceled` 事件/审计；契约按提交结果确定同等推进（额度用尽→`completed`，否则保持 `active`）。
 - 启动自动登录/自动核对只更新委托状态与审计；若核对置 `unknown`，同事务把契约 `active → paused`（进入暂停）；不自动解除 `paused`，契约恢复仍由下游调用触发（见 `06`）。
 - 已绑定 `broker_order_id` 的 `unknown` 委托可定期只读查询更新委托/成交（不自动解除契约 `paused`）；未绑定的 `unknown` 只在重启核对或下游恢复时按 `05` 认领规则复查。
 - 基础契约与 `repeat_*` 都保留契约级暂停 / 恢复 / 终止。
@@ -64,6 +65,7 @@
 | `pending_submit` | 券商拒绝 | `rejected` |
 | `pending_submit` | 提交超时/断连 | `unknown` |
 | `pending_submit` | 终止/到期且尚未提交券商（`submit_started_at` 为空） | `canceled` |
+| `pending_submit` | 提交前回收（崩溃/worker 失败，`submit_started_at` 为空且超过阈值，扫描回收） | `canceled` |
 | `submitted` | 部分成交 | `partially_filled` |
 | `submitted` / `partially_filled` | 全部成交 | `filled` |
 | `submitted` / `partially_filled` | 撤单成功（含超时/到期/终止） | `canceled` |

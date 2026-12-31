@@ -32,11 +32,11 @@ redshift-x 的 `TradingCapabilities` 不能整套照搬（含 Redshift 自身开
 | `odd_lot_sell_allowed` | EMTL `true`；妙想 `false` | **采纳**：零股卖出按此校验；妙想零股卖出直接拒绝，EMTL 按规则 |
 | `cancel_is_async` | 两者均 `true` | **采纳**：撤单接口成功只表示请求已提交，必须轮询到终态；无幂等键，不盲目重发（见 `05`） |
 | `order_reports_complete` | 妙想 `false` | **采纳**：妙想无逐笔成交/Cjbh，成交按委托行累计成交量/价覆盖更新；EMTL 按订单内 `Cjbh` 去重累加（`fills(order_id, trade_id)`） |
-| 妙想请求特征 | 无会话、API Key 头；频率限制退避 2s→30s；查询有 2s TTL 缓存 | 开户时实际查询校验 Key；限频按退避暂停/降速该账户请求；风控/`unknown` 认领查询强制刷新（不走 2s TTL 缓存） |
+| 妙想请求特征 | 无会话、API Key 头；频率限制退避 2s→30s；查询有 2s TTL 缓存 | 开户时实际查询校验 Key；限频按退避暂停/降速该账户请求；Go 版无查询缓存、始终直查最新 |
 
 ## 迁移边界
 
 - 只转换券商协议 / 账户 / 委托查询与回报层到 Go；**不搬** redshift-x 的交易任务引擎、T0、守卫开关、自动重挂等业务逻辑（pactum 自己的契约/状态机/执行规则见 `03` / `04` / `05`）。
-- 不迁移 `emtl-rs` 的 HTTP 服务与 CLI；也不照搬其 `FileSerializer` 文件会话持久化（该文件含 `validate_key`、cookies、可选不可逆 `password_hash`，无明文口令）——pactum 券商会话只在内存；账号凭据按 `06` 默认加密持久化（密钥与密文分离保管，具体方案后续讨论；不明文落盘）。
-- 技术实现细节（验证码 OCR 的 Go 方案等）在开发阶段确定，设计文档只约束行为与边界。
+- 不迁移 `emtl-rs` 的 HTTP 服务与 CLI；也不照搬其 `FileSerializer` 文件会话持久化（该文件含 `validate_key`、cookies、可选不可逆 `password_hash`，无明文口令）——pactum 券商会话只在内存；账号凭据按 `06` 使用 AES-256-GCM + 文件密钥环加密持久化（密钥与密文分离保管，不明文落盘）。
+- 验证码 OCR 的技术实现已在 `docs/tech/10-ocr.md` 定稿（接口、solver 形态、错误分类、安全与测试；不把重型 OCR 依赖编入主二进制）。
 

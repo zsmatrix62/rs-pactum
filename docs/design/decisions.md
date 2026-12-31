@@ -8,7 +8,7 @@
 - 只接东财账户：EMTL 实盘 + 妙想模拟盘；第一版两者都接；EMTL 用 Go 重写。
 - 契约 = 协议内置固定类型 + 参数（无 DSL）；下游提交契约实例 + 信号。
 - 不做：生成信号、人工确认、账户级急停、自维护持仓账本、自动重挂/补单、自建行情。
-- 凭据默认加密持久化（密钥与密文分离保管，方案后续定）；券商会话只在内存；不明文落盘/写日志/回显。
+- 凭据 AES-256-GCM 加密持久化（多版本 `key_id` 文件密钥环，密钥与密文分离保管；身份指纹独立 HMAC 密钥环）；券商会话只在内存；不明文落盘/写日志/回显。
 - 每个调用方一个 API Key；账户/契约/订单/事件按调用方隔离；越权 404。
 - 协议层：EMTL 接口/数据结构/错误分类与 `emtl-rs` 完全一致（仅 Go 生态适配）；妙想对齐 `miaoxiang.rs`；统一券商协议层 + EMTL/妙想两实现；不迁移 emtl-rs 的 server/CLI/文件会话，不搬 Redshift 业务逻辑。
 
@@ -45,7 +45,7 @@
 - 连续竞价时段：`[09:30,11:30)`、`[13:00,14:57)`（北京时间）；集合竞价、收盘集合竞价（14:57–15:00）、非交易时段拒绝。
 - 交易日历：`fuyao /api/a-share/calendar/trading-days`（`X-api-key`，`start_date`/`end_date` YYYYMMDD，`data.item[].date`）；持久化 MySQL；启动 + 每日开盘前刷新（失败退避重试）；拉取范围覆盖当年+次年；缺失/失败 fail-closed；每日次数北京时间 0:00 重置。
 - 行情：`tdx`；报价须当前交易日；已核实 TDX 协议不提供涨跌停/停牌字段 → 本地按 `pre_close` + 板块/ST 规则计算涨跌停、按行情状态判定停牌；缺价拒绝。
-- 保护限价（沿用现有 `sizing.rs` /《成交保障与滑点》，整数分）：`opponent` 锚买 `ask1`/卖 `bid1`，偏移 `none`/`bps`（ceil，≥1 分）/`amount_cents`，板块价格笼子（688/689/300/301 ±2%），涨跌停封顶；`limit` 直接用 `limit_price`（仅校验涨跌停范围，交易所笼子/拒单落 `rejected`）；`market_protection` 用涨停/跌停保护价；最终 `limit_price` 用于所有模式的资金校验与 amount 折算。
+- 保护限价（沿用现有 `sizing.rs` /《成交保障与滑点》，整数分）：`opponent` 锚买 `ask1`/卖 `bid1`，偏移 `none`/`bps`（ceil，≥1 分）/`amount_cents`，板块价格笼子（688/689/300/301 ±2%），涨跌停封顶；`limit` 直接用 `limit_price`（仅校验涨跌停范围，交易所笼子/拒单落 `rejected`）；`market_protection` 用涨停/跌停保护价，并按板块价格笼子取交集（参考价取卖一/买一或最新价）；最终 `limit_price` 用于所有模式的资金校验与 amount 折算。
 - 涨跌停不追买 / 跌停不卖：第一版固定启用，无契约开关；买入现价 ≥ 涨停价或卖出现价 ≤ 跌停价 → 拒绝信号。
 - 数量：`shares` 按板块申报规则校验（主板/创业板 100 股整数倍；科创板 ≥200 股、1 股递增；北交所 ≥100 股、1 股递增；零股卖出按券商规则，妙想 `odd_lot_sell_allowed=false` 拒绝零股）；`amount` 单位为分，按最终保护限价折算并按板块规则取整，不足最小数量拒绝；买入资金校验 `股数 × 保护限价`（费用由券商侧校验）。
 - 券商校验：实时查询资产/总持仓/可卖数量/现有委托；不维护持仓账本；同账户+同标的+同方向存在任何非终态委托（含本服务遗留与服务外）→ 拒绝信号；查询失败/不完整 fail-closed。
@@ -93,7 +93,7 @@
 - 行情 `tdx`；日历 `fuyao`；东财只负责交易账户协议。
 - 采纳：`has_client_order_id=false`、`odd_lot_sell_allowed`（妙想 `false` 拒绝零股卖出）、`cancel_is_async=true`、妙想 `order_reports_complete=false`。
 - 不采用：`price_modes` 限制（引擎算保护限价统一按限价提交，三模式都支持）、`requires_interactive_login`/`ManualOnly`（自动 OCR、无人值守）、Redshift 默认只读开关（账户类型决定真实下单）。
-- 技术实现（OCR 的 Go 方案等）开发阶段定。
+- 验证码 OCR 技术实现已定稿：`CaptchaSolver` 接口不变，主二进制不编入重型 OCR 依赖，采用部署方独立 sidecar（Unix socket 优先/HTTP 可选）；未配置走 `config_error`，运行中不可用走 `solver_unavailable` 暂态退避，均不耗券商登录预算；只有真实提交到券商的尝试计数（详见 `tech/10-ocr.md`）。
 
 ## 验证
 

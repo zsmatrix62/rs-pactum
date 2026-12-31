@@ -7,7 +7,8 @@
 - Base path：`/v1`；JSON 请求/响应，`Content-Type: application/json`；字段名 `snake_case`。
 - 鉴权：`Authorization: Bearer <api_key>`；每个调用方一个 API Key。资源按调用方隔离——所有列表、详情、事件查询只返回当前调用方拥有的账户/契约/事件；过滤参数（`account_key`、`contract_id` 等）不能越权，传入不属于自己的值返回 404 `NOT_FOUND`。同一调用方名下的多个账户归该调用方所有。
 - 时间：RFC3339 带时区；金额口径遵循 `03`（`quantity.amount` 为分，`price.slippage.amount_cents` 为分，`limit_price` 为元、最多 2 位小数）；ID 均为不透明字符串。
-- 严格 JSON：拒绝未知字段、类型不符、缺必填（同 `03` 校验规则）。
+- 严格 JSON：拒绝未知字段、重复键、类型不符、缺必填、请求中的 `null`（字段名区分大小写精确匹配；同 `03` 校验规则）。
+- 运维端点（无鉴权、无敏感信息）：`GET /healthz` 进程存活；`GET /readyz` 就绪（启动状态加载+DB+密钥环；账户 offline/日历缺失不使 readyz=false）。
 - 成功响应：直接返回数据对象（列表接口用 `{ "items": [...], "next_cursor": "..." }`，`next_cursor` 仅出现在分页/事件流）。
 - 错误响应：
 
@@ -67,7 +68,7 @@
 请求体 = `03` 的契约实例：公共字段（`client_contract_id`、`type`、`account_key`、`symbol`、`quantity`、`valid_until`、`price`、`cancel_after_seconds`）+ 类型专属 `params` 对象（`repeat_*`：`max_count`、`daily_max_count`、`max_days`、`inflight_policy`；`buy`/`sell` 无 `params` 或 `{}`）。请求不传 `type_version`（由服务固定当前版本）。
 
 - `201`：新创建 → Contract 对象。
-- `200`：幂等重放（`client_contract_id` 同内容指纹）→ 同一 Contract 对象（不重新落库/占位）。
+- `200`：幂等重放（`client_contract_id` 同内容指纹）→ 同一 Contract 对象（不重新落库、不重新占用方向）。
 - `409 CONTRACT_ID_CONFLICT`：同 `client_contract_id` 但内容指纹不同。
 - `409 DIRECTION_CONFLICT`：同账户 + 同标的方向集合与现有 `active`/`paused` 契约重叠；`error.details` 带冲突方向与现有 `contract_id`。
 - `404 NOT_FOUND`：`account_key` 不存在或不属于调用方。
@@ -170,11 +171,11 @@ Contract 对象：创建时提交的已归一契约参数 + 服务字段：
 - `result`：`accepted`（已扣次数并创建委托，带 `order_id`）/ `rejected`（带 `reason_code` + `reason`）/ `queued`（`repeat_*` 且 `inflight_policy=queue`，带 `expires_at`）。
 - 重复 `signal_id`（同调用方）：返回**原回执**（同样的 `result` / 原因 / `order_id`），不重复执行；重试须换新 `signal_id`。
 - 请求体格式/字段错误 → `400 VALIDATION_ERROR`；契约不存在/非本调用方 → `404 NOT_FOUND`。
-- `reason_code` 枚举（只增不改）：`CONTRACT_NOT_ACTIVE`、`DIRECTION_MISMATCH`、`NON_TRADING_TIME`、`CALENDAR_UNAVAILABLE`、`ACCOUNT_OFFLINE`、`BROKER_UNAVAILABLE`、`QUOTE_UNAVAILABLE`、`SUSPENDED`、`LIMIT_UP_NO_CHASE`、`LIMIT_DOWN_NO_SELL`、`PRICE_OUT_OF_LIMIT`、`UNSUPPORTED_TICK_SIZE`、`INVALID_QUANTITY`、`INSUFFICIENT_FUNDS`、`INSUFFICIENT_SELLABLE`、`ORDER_CONFLICT`、`INFLIGHT_EXISTS`、`DAILY_LIMIT_REACHED`、`QUOTA_EXHAUSTED`。
+- `reason_code` 枚举（只增不改）：`CONTRACT_NOT_ACTIVE`、`DIRECTION_MISMATCH`、`NON_TRADING_TIME`、`CALENDAR_UNAVAILABLE`、`ACCOUNT_OFFLINE`、`BROKER_UNAVAILABLE`、`QUOTE_UNAVAILABLE`、`SUSPENDED`、`LIMIT_UP_NO_CHASE`、`LIMIT_DOWN_NO_SELL`、`PRICE_OUT_OF_LIMIT`、`UNSUPPORTED_TICK_SIZE`、`UNSUPPORTED_SYMBOL`、`INVALID_QUANTITY`、`INSUFFICIENT_FUNDS`、`INSUFFICIENT_SELLABLE`、`ORDER_CONFLICT`、`INFLIGHT_EXISTS`、`DAILY_LIMIT_REACHED`、`QUOTA_EXHAUSTED`。
 
 ## 契约控制
 
-- `POST /v1/contracts/{contract_id}/pause` → `200` + Contract 对象（`active → paused`；已 `paused` 幂等返回 200）。
+- `POST /v1/contracts/{contract_id}/pause` → `200` + Contract 对象（空体请求可省略 Content-Type）（`active → paused`；已 `paused` 幂等返回 200）。
 - `POST /v1/contracts/{contract_id}/resume` → `200` + Contract 对象（按 `04` 复查后推进）；若因 `unknown` 仍无法判定 → `409 RESUME_BLOCKED`（契约保持 `paused`）；券商不可用 → `503 BROKER_UNAVAILABLE`（契约不变）。
 - `POST /v1/contracts/{contract_id}/terminate` → `200` + Contract 对象（`terminated` 幂等返回 200）。
 - 对终态契约做 pause/resume，或对 `completed`/`expired` 做 terminate → `409 INVALID_CONTRACT_STATE`。
@@ -215,6 +216,9 @@ Contract 对象：创建时提交的已归一契约参数 + 服务字段：
 | 400 | `VALIDATION_ERROR` | 请求体/参数严格校验失败；`details.fields` 给出字段路径与原因 |
 | 400 | `INVALID_CURSOR` | 事件/列表游标无效 |
 | 401 | `UNAUTHENTICATED` | 缺少或无效 API Key |
+| 405 | `METHOD_NOT_ALLOWED` | 路径存在但方法不支持（响应带 `Allow`） |
+| 413 | `PAYLOAD_TOO_LARGE` | 请求体超过配置上限 |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | `Content-Type` 非 `application/json` |
 | 404 | `NOT_FOUND` | 资源不存在或不属于当前调用方（账户/契约/订单） |
 | 409 | `CONTRACT_ID_CONFLICT` | 同 `client_contract_id` 但内容指纹不同 |
 | 409 | `DIRECTION_CONFLICT` | 创建契约方向集合重叠（`details`：冲突方向、现有 `contract_id`） |
@@ -222,7 +226,10 @@ Contract 对象：创建时提交的已归一契约参数 + 服务字段：
 | 409 | `INVALID_CONTRACT_STATE` | 契约控制操作在非法状态 |
 | 409 | `RESUME_BLOCKED` | 恢复时 `unknown` 仍无法判定 |
 | 422 | `ACCOUNT_LOGIN_FAILED` | 券商登录 / 妙想 API Key 校验失败 |
+| 429 | `RATE_LIMITED` | 调用方/登录限流（响应带 `Retry-After`） |
 | 503 | `BROKER_UNAVAILABLE` | 券商/上游不可用或超时（登录、查询等） |
+| 503 | `CALENDAR_UNAVAILABLE` | 创建契约时交易日历缺失/刷新失败（fail-closed） |
 | 500 | `INTERNAL_ERROR` | 服务内部错误 |
+| 504 | `REQUEST_TIMEOUT` | 请求处理超过路由级超时（普通请求约 15s；开户/登录 60s） |
 
 > 信号领域结果（拒绝/排队/重复）不走错误码，按上文 `200 + 回执` 处理。
