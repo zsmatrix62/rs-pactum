@@ -141,5 +141,11 @@
         "REQ-STORE"
       ]
     }
-  ]
+  ],
+  "redshift_baseline": {
+    "file": "redshift_baseline.json",
+    "repository": "redshift-x",
+    "commit": "841e0f71b549d0c053e6ed6dec1ec8d30f525af6",
+    "total_entries": 153
+  }
 }

@@ -115,6 +115,78 @@
         "TestCompressedResponseAndDecompressError",
         "TestAddressConfigAndFailover"
       ]
+    },
+    {
+      "id": "REQ-ACCOUNT-SECURITY",
+      "title": "account identity/fingerprint/login budget/concurrency",
+      "tests": [
+        "TestIdentityNormalizationAndFingerprintKeyGuard",
+        "TestLoginBudgetHardLockAndReopen",
+        "TestReencryptAllCAS"
+      ]
+    },
+    {
+      "id": "REQ-CRASH-RECOVERY",
+      "title": "pending_submit recovery, unknown claim, subprocess crash hooks/replay",
+      "tests": [
+        "TestPendingSubmitRecoveryBindsWithoutResubmit",
+        "TestSubmitUnknownPausesContract",
+        "TestReplayManifestScenarios",
+        "TestStartRecoveryAndExpiryScan"
+      ]
+    },
+    {
+      "id": "REQ-CALENDAR-SESSION",
+      "title": "trading calendar/session fail-closed",
+      "tests": [
+        "TestSignalRejectsNonTradingDay",
+        "TestFuyaoTradingDays",
+        "TestTradingSessionAndSeconds"
+      ]
+    },
+    {
+      "id": "REQ-ORDER-LIFECYCLE",
+      "title": "order polling/fills/status transitions/cancel",
+      "tests": [
+        "TestPollOrdersAppliesTerminalFilledStatus",
+        "TestValidOrderTransition",
+        "TestRepeatQueueAndPollFills",
+        "TestDropExpiredQueued"
+      ]
+    },
+    {
+      "id": "REQ-AUDIT-REDACTION",
+      "title": "audit redaction/truncation/canary",
+      "tests": [
+        "TestAuditRedactionAndTruncationPreservesRequiredFields",
+        "TestCanaryNoCredentialLeak"
+      ]
+    },
+    {
+      "id": "REQ-CONFIG-DEPLOY",
+      "title": "config strict decode/TLS/perms/pool/tx timeout",
+      "tests": [
+        "TestLoadStrict",
+        "TestProdRejectsDevEnvKey",
+        "TestConfigPermissionsTrailingAndCalendarTime",
+        "TestValidateMySQLDSNTLSModes"
+      ]
+    },
+    {
+      "id": "REQ-MIAOXIANG-E2E",
+      "title": "Miaoxiang adapter full-flow API e2e and read-only live e2e",
+      "tests": [
+        "TestMiaoxiangFullFlowAPIServer",
+        "TestMiaoxiangReadOnlyLogin"
+      ]
+    },
+    {
+      "id": "REQ-BASELINE",
+      "title": "redshift-x 153 baseline mapping gate and traceability report",
+      "tests": [
+        "TestRedshiftBaselineMappingGate",
+        "TestRequirementTraceability"
+      ]
     }
   ]
 }

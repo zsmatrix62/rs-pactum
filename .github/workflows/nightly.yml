@@ -16,6 +16,7 @@ jobs:
         image: mysql:8.4
         env:
           MYSQL_ROOT_PASSWORD: root
+          MYSQL_ROOT_HOST: "%"
           MYSQL_DATABASE: pactum_nightly
           MYSQL_USER: pactum
           MYSQL_PASSWORD: pactum
@@ -26,6 +27,8 @@ jobs:
           --health-interval=5s --health-timeout=5s --health-retries=20
     env:
       PACTUM_TEST_MYSQL_DSN: "pactum:pactum@tcp(127.0.0.1:3306)/pactum_nightly?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4"
+      PACTUM_TEST_ADMIN_DSN: "root:root@tcp(127.0.0.1:3306)/?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4"
+      PACTUM_TEST_RUN_ID: "nightly${{ github.run_number }}"
       PACTUM_TEST_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +56,7 @@ jobs:
         image: mysql:8.4
         env:
           MYSQL_ROOT_PASSWORD: root
+          MYSQL_ROOT_HOST: "%"
           MYSQL_DATABASE: pactum_e2e
           MYSQL_USER: pactum
           MYSQL_PASSWORD: pactum
@@ -63,6 +67,8 @@ jobs:
           --health-interval=5s --health-timeout=5s --health-retries=20
     env:
       PACTUM_TEST_MYSQL_DSN: "pactum:pactum@tcp(127.0.0.1:3306)/pactum_e2e?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4"
+      PACTUM_TEST_ADMIN_DSN: "root:root@tcp(127.0.0.1:3306)/?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4"
+      PACTUM_TEST_RUN_ID: "e2e${{ github.run_number }}"
       PACTUM_TEST_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v4
@@ -78,3 +84,13 @@ jobs:
           PACTUM_MIAOXIANG_BASE_URL: ${{ secrets.PACTUM_MIAOXIANG_BASE_URL }}
           PACTUM_TEST_REQUIRE_E2E: "1"
         run: go test -count=1 -tags integration -timeout 5m ./test/e2e -run '^TestMiaoxiangReadOnlyLogin$'
+      - name: real miaoxiang simulated full flow (controlled account; requires secrets)
+        env:
+          PACTUM_MIAOXIANG_FULL_E2E: "1"
+          PACTUM_MIAOXIANG_API_KEY: ${{ secrets.PACTUM_MIAOXIANG_API_KEY }}
+          PACTUM_MIAOXIANG_BASE_URL: ${{ secrets.PACTUM_MIAOXIANG_BASE_URL }}
+          PACTUM_MIAOXIANG_E2E_SYMBOL: ${{ secrets.PACTUM_MIAOXIANG_E2E_SYMBOL }}
+          PACTUM_MIAOXIANG_E2E_LIMIT_CENTS: ${{ secrets.PACTUM_MIAOXIANG_E2E_LIMIT_CENTS }}
+          PACTUM_MIAOXIANG_E2E_QUANTITY: ${{ secrets.PACTUM_MIAOXIANG_E2E_QUANTITY }}
+          PACTUM_TEST_REQUIRE_E2E: "1"
+        run: go test -count=1 -tags integration -timeout 5m ./test/e2e -run '^TestMiaoxiangRealSimulatedFlow$'

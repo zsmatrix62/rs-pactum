@@ -11,8 +11,14 @@ import (
 )
 
 type replayManifest struct {
-	SchemaVersion int `json:"schema_version"`
-	Scenarios     []struct {
+	SchemaVersion    int `json:"schema_version"`
+	RedshiftBaseline struct {
+		File         string `json:"file"`
+		Repository   string `json:"repository"`
+		Commit       string `json:"commit"`
+		TotalEntries int    `json:"total_entries"`
+	} `json:"redshift_baseline"`
+	Scenarios []struct {
 		ID       string   `json:"id"`
 		Priority string   `json:"priority"`
 		File     string   `json:"file"`
@@ -31,6 +37,12 @@ func TestReplayManifestScenarios(t *testing.T) {
 	}
 	if manifest.SchemaVersion != 1 || len(manifest.Scenarios) == 0 {
 		t.Fatalf("invalid manifest: %+v", manifest)
+	}
+	if manifest.RedshiftBaseline.Repository != "redshift-x" || manifest.RedshiftBaseline.Commit == "" || manifest.RedshiftBaseline.TotalEntries != 153 {
+		t.Fatalf("invalid redshift baseline metadata: %+v", manifest.RedshiftBaseline)
+	}
+	if _, err := os.Stat(filepath.Join("..", "..", "testdata", "replay", manifest.RedshiftBaseline.File)); err != nil {
+		t.Fatalf("missing redshift baseline file: %v", err)
 	}
 	for _, entry := range manifest.Scenarios {
 		if entry.ID == "" || entry.File == "" || entry.Priority != "P0" && entry.Priority != "P1" {

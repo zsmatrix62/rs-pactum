@@ -17,7 +17,7 @@ func OpenTestStore(t *testing.T) *store.Store {
 	if testing.Short() {
 		t.Skip("integration: -short")
 	}
-	dsn := os.Getenv("PACTUM_TEST_MYSQL_DSN")
+	dsn := testDSN(t)
 	if dsn == "" {
 		if os.Getenv("PACTUM_TEST_REQUIRE_DB") == "1" {
 			t.Fatal("PACTUM_TEST_MYSQL_DSN is required in this environment")

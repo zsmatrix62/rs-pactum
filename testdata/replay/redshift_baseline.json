@@ -1,0 +1,1557 @@
+{
+  "schema_version": 1,
+  "source": {
+    "repository": "redshift-x",
+    "commit": "841e0f71b549d0c053e6ed6dec1ec8d30f525af6",
+    "source_file": "任务场景/执行进度.md",
+    "total_entries": 153
+  },
+  "entries": [
+    {
+      "id": "ENTRY-001",
+      "category": "建仓",
+      "name": "无信号等待到日终",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-002",
+      "category": "建仓",
+      "name": "启用后 B 信号自动买入（固定手数）",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "mapped",
+      "pactum_scenarios": [
+        "basic_buy"
+      ],
+      "difference": "pactum basic_buy 回放覆盖信号自动买入、下单与状态推进；不包含 redshift-x 固定手数配置维度。"
+    },
+    {
+      "id": "ENTRY-003",
+      "category": "建仓",
+      "name": "启用前已有信号不触发",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-004",
+      "category": "建仓",
+      "name": "可用资金比例口径",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-005",
+      "category": "建仓",
+      "name": "固定金额口径",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-006",
+      "category": "建仓",
+      "name": "目标仓位口径",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-007",
+      "category": "建仓",
+      "name": "资金不足-按可用缩减/不足一手跳过",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-008",
+      "category": "建仓",
+      "name": "资金不足-跳过本次等下次信号",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-009",
+      "category": "建仓",
+      "name": "资金不足-放弃并停用任务",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-010",
+      "category": "建仓",
+      "name": "涨停不追买开关",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-011",
+      "category": "建仓",
+      "name": "手动确认-确认下单",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-012",
+      "category": "建仓",
+      "name": "手动确认-放弃",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-013",
+      "category": "建仓",
+      "name": "手动确认-暂停/超时/异常恢复",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-014",
+      "category": "建仓",
+      "name": "对手价未成交超时撤单",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "mapped",
+      "pactum_scenarios": [
+        "cancel_after_timeout"
+      ],
+      "difference": "pactum cancel_after_timeout 回放覆盖对手价未成交超时撤单；不包含 redshift-x requ 挂单选项。"
+    },
+    {
+      "id": "ENTRY-015",
+      "category": "建仓",
+      "name": "对手价未成交撤单后重挂",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-016",
+      "category": "建仓",
+      "name": "市价模式成交与保护限价",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-017",
+      "category": "建仓",
+      "name": "同一交易每日固定一次、总触发上限",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-018",
+      "category": "建仓",
+      "name": "有效期与到期策略",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-019",
+      "category": "建仓",
+      "name": "暂停/恢复/终止",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-020",
+      "category": "建仓",
+      "name": "应用重启恢复",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-021",
+      "category": "建仓",
+      "name": "同账户同标的冲突",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "ENTRY-022",
+      "category": "建仓",
+      "name": "界面、订单、持仓一致性",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 仅实现通用 buy/sell/repeat_* 契约与信号/定价/执行规则，不包含 redshift-x 的可用资金比例/目标仓位/多日固定次数/手动确认/重新挂单等产品规则；有意差异记录于 docs/design/decisions.md。"
+    },
+    {
+      "id": "EXIT-001",
+      "category": "减仓",
+      "name": "无信号等待到日终",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-002",
+      "category": "减仓",
+      "name": "S 信号自动卖出（全部可卖）",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-003",
+      "category": "减仓",
+      "name": "可卖不足三种策略",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-004",
+      "category": "减仓",
+      "name": "可卖持仓比例",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-005",
+      "category": "减仓",
+      "name": "固定金额/固定手数",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-006",
+      "category": "减仓",
+      "name": "跌停不卖开关",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-007",
+      "category": "减仓",
+      "name": "每日触发上限与总触发次数",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-008",
+      "category": "减仓",
+      "name": "手动确认-确认/放弃",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-009",
+      "category": "减仓",
+      "name": "手动确认-暂停/停止/超时",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-010",
+      "category": "减仓",
+      "name": "对手价未成交-撤单/重挂",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-011",
+      "category": "减仓",
+      "name": "市价模式与部分成交",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-012",
+      "category": "减仓",
+      "name": "启用前基线/启用后触发",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-013",
+      "category": "减仓",
+      "name": "暂停/恢复/终止",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-014",
+      "category": "减仓",
+      "name": "应用重启恢复与冲突任务",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-015",
+      "category": "减仓",
+      "name": "有效期到期与跨日",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-016",
+      "category": "减仓",
+      "name": "无行情/停牌",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-017",
+      "category": "减仓",
+      "name": "界面列表 S 高亮与详情记录",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "EXIT-018",
+      "category": "减仓",
+      "name": "账户/订单/持仓一致性",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 无 redshift-x 减仓业务概念，仅保留通用 sell/repeat_sell 契约、可卖数量校验与零股能力口径。"
+    },
+    {
+      "id": "T0-SB-001",
+      "category": "T0-SB",
+      "name": "首腿 S 信号 → 卖出提交 → 成交",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-002",
+      "category": "T0-SB",
+      "name": "第一腿委托已提交未成交时列表 S 高亮（当前 P0 bug）",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-003",
+      "category": "T0-SB",
+      "name": "第一腿部分成交 → 第二腿按实际成交量",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-004",
+      "category": "T0-SB",
+      "name": "完整一轮 S → B 完成",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-005",
+      "category": "T0-SB",
+      "name": "第一腿全部成交、无第二腿 → 14:55 自动平回",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-006",
+      "category": "T0-SB",
+      "name": "第一腿部分成交、无第二腿 → 平回实际残留",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-007",
+      "category": "T0-SB",
+      "name": "第二腿部分成交或委托中到截止 → 平回剩余",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-008",
+      "category": "T0-SB",
+      "name": "第一腿未成交到截止（当前茅台现场）",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-009",
+      "category": "T0-SB",
+      "name": "自动平回单未成交/超时/被拒/失败",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-010",
+      "category": "T0-SB",
+      "name": "未完成腿=保留到次日",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-011",
+      "category": "T0-SB",
+      "name": "未完成腿=只提示",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-012",
+      "category": "T0-SB",
+      "name": "启用前/暂停/恢复/信号源失效的基线",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-013",
+      "category": "T0-SB",
+      "name": "三种数量口径",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-014",
+      "category": "T0-SB",
+      "name": "数量不足三策略",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-015",
+      "category": "T0-SB",
+      "name": "多轮/最大轮数",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-016",
+      "category": "T0-SB",
+      "name": "手动确认各阶段",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-017",
+      "category": "T0-SB",
+      "name": "委托撤单/重挂/部分成交",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-018",
+      "category": "T0-SB",
+      "name": "暂停/恢复/终止/编辑/复制/重启",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-019",
+      "category": "T0-SB",
+      "name": "跨午休/跨收盘/跨日时间边界",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-020",
+      "category": "T0-SB",
+      "name": "任务列表 S/B 高亮全生命周期",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-021",
+      "category": "T0-SB",
+      "name": "分时图 T0 标记三态",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-022",
+      "category": "T0-SB",
+      "name": "首腿成交后第二腿缺失但账户可卖/资金边界",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-023",
+      "category": "T0-SB",
+      "name": "收益/结算字段与 UI 结果",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-SB-024",
+      "category": "T0-SB",
+      "name": "非交易时段/无行情/停牌不误触发",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先卖后买/自动平回策略，相关风险由通用 sell/buy 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-001",
+      "category": "T0-BS",
+      "name": "首腿 B 信号买入并高亮",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-002",
+      "category": "T0-BS",
+      "name": "无底仓/可卖不足约束",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-003",
+      "category": "T0-BS",
+      "name": "完整一轮 B → S 完成",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-004",
+      "category": "T0-BS",
+      "name": "第一腿买入成交、无第二腿 S → 14:55 自动平回",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-005",
+      "category": "T0-BS",
+      "name": "第一腿买入未成交到截止",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-006",
+      "category": "T0-BS",
+      "name": "第一腿买入部分成交、无第二腿",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-007",
+      "category": "T0-BS",
+      "name": "第二腿卖出部分成交/委托中到截止",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-008",
+      "category": "T0-BS",
+      "name": "未完成腿 hold / notice",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-009",
+      "category": "T0-BS",
+      "name": "第一腿/第二腿撤单重挂/部分成交",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-010",
+      "category": "T0-BS",
+      "name": "多轮/最大轮数",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-011",
+      "category": "T0-BS",
+      "name": "数量口径与不足策略",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-012",
+      "category": "T0-BS",
+      "name": "手动确认/暂停/恢复/终止/重启",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-013",
+      "category": "T0-BS",
+      "name": "启用前基线/信号源异常",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-014",
+      "category": "T0-BS",
+      "name": "跨午休/收盘/次日时间边界",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-015",
+      "category": "T0-BS",
+      "name": "任务列表 B/S 高亮全阶段",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "T0-BS-016",
+      "category": "T0-BS",
+      "name": "分时图标记与账户一致性",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 不实现 redshift-x T0 先买后卖/自动平回策略，相关风险由通用 buy/sell 契约显式表达与约束。"
+    },
+    {
+      "id": "ORD-001",
+      "category": "订单/成交",
+      "name": "对手价买卖限价生成",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-002",
+      "category": "订单/成交",
+      "name": "市价保护限价生成",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-003",
+      "category": "订单/成交",
+      "name": "委托提交成功并立即成交",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-004",
+      "category": "订单/成交",
+      "name": "委托提交后被券商拒绝",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-005",
+      "category": "订单/成交",
+      "name": "委托未成交超时撤单",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-006",
+      "category": "订单/成交",
+      "name": "撤单后重挂成功",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-007",
+      "category": "订单/成交",
+      "name": "重挂次数耗尽",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-008",
+      "category": "订单/成交",
+      "name": "部分成交后剩余继续挂/撤单",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-009",
+      "category": "订单/成交",
+      "name": "委托期间行情变化/盘口不可用",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-010",
+      "category": "订单/成交",
+      "name": "委托期间暂停/终止任务",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-011",
+      "category": "订单/成交",
+      "name": "手动确认超时/确认/放弃",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-012",
+      "category": "订单/成交",
+      "name": "重复信号幂等与防重复下单",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-013",
+      "category": "订单/成交",
+      "name": "自动平回订单生命周期",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-014",
+      "category": "订单/成交",
+      "name": "资金冻结与释放一致性",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-015",
+      "category": "订单/成交",
+      "name": "持仓/可卖冻结与 T+1",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-016",
+      "category": "订单/成交",
+      "name": "订单/成交与账户投影一致性",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-017",
+      "category": "订单/成交",
+      "name": "券商延迟回报",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "ORD-018",
+      "category": "订单/成交",
+      "name": "撤单失败/撤单被拒",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 采用自有订单状态机、unknown 暂停/核对与成交幂等语义；不包含 redshift-x 执行业务层的改单/重挂/人工确认，差异由 05 文档记录。"
+    },
+    {
+      "id": "CLOCK-001",
+      "category": "时间/回放",
+      "name": "暂停定位到信号前再跨信号",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-002",
+      "category": "时间/回放",
+      "name": "启用时已有历史信号不补触发",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-003",
+      "category": "时间/回放",
+      "name": "播放跨信号（正常速度/加速）",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-004",
+      "category": "时间/回放",
+      "name": "快速向前拖动跨信号",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-005",
+      "category": "时间/回放",
+      "name": "快速向后拖动回放",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-006",
+      "category": "时间/回放",
+      "name": "跨午休/收盘/开收盘边界",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-007",
+      "category": "时间/回放",
+      "name": "跨交易日",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-008",
+      "category": "时间/回放",
+      "name": "委托提交在途拖动时钟（茅台候选竞态）",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-009",
+      "category": "时间/回放",
+      "name": "连续高频拖动",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-010",
+      "category": "时间/回放",
+      "name": "时钟变更与任务启用同步",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-011",
+      "category": "时间/回放",
+      "name": "回放时钟重启/状态持久化",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-012",
+      "category": "时间/回放",
+      "name": "时间轴播放与 T0 轮询/交易轮询",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-013",
+      "category": "时间/回放",
+      "name": "午休/收盘后重挂跨时段",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "CLOCK-014",
+      "category": "时间/回放",
+      "name": "时钟跳跃期间任务基线/信号缓存",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 使用独立 clock/market 假时钟与 14:57 连续竞价截止等 05 规则，不照搬 redshift-x 时间与回放引擎内部实现。"
+    },
+    {
+      "id": "ERR-001",
+      "category": "异常/恢复",
+      "name": "信号源不可用",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-002",
+      "category": "异常/恢复",
+      "name": "报价不可用（无报价/字段为0/缺买一卖一）",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-003",
+      "category": "异常/恢复",
+      "name": "标的停牌",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-004",
+      "category": "异常/恢复",
+      "name": "涨停/跌停保护边界",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-005",
+      "category": "异常/恢复",
+      "name": "券商拒单-参数/资金/持仓不足",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-006",
+      "category": "异常/恢复",
+      "name": "券商延迟回报",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-007",
+      "category": "异常/恢复",
+      "name": "撤单失败",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-008",
+      "category": "异常/恢复",
+      "name": "定时/轮询异常恢复",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-009",
+      "category": "异常/恢复",
+      "name": "应用重启-等待信号任务",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "mapped",
+      "pactum_scenarios": [
+        "crash_after_broker_accept",
+        "crash_submit_after_commit"
+      ],
+      "difference": "pactum 崩溃/恢复 P0 回放（Hooks 子进程 re-abort + restart/assert）覆盖等价重启恢复语义；具体业务动作按 05/06 调整。"
+    },
+    {
+      "id": "ERR-010",
+      "category": "异常/恢复",
+      "name": "应用重启-首腿/第二腿委托中",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "mapped",
+      "pactum_scenarios": [
+        "crash_after_broker_accept",
+        "crash_submit_after_commit"
+      ],
+      "difference": "pactum 崩溃/恢复 P0 回放（Hooks 子进程 re-abort + restart/assert）覆盖等价重启恢复语义；具体业务动作按 05/06 调整。"
+    },
+    {
+      "id": "ERR-011",
+      "category": "异常/恢复",
+      "name": "应用重启-自动平回/待确认",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "mapped",
+      "pactum_scenarios": [
+        "crash_after_broker_accept",
+        "crash_submit_after_commit"
+      ],
+      "difference": "pactum 崩溃/恢复 P0 回放（Hooks 子进程 re-abort + restart/assert）覆盖等价重启恢复语义；具体业务动作按 05/06 调整。"
+    },
+    {
+      "id": "ERR-012",
+      "category": "异常/恢复",
+      "name": "任务启动恢复（异常退出后恢复）",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-013",
+      "category": "异常/恢复",
+      "name": "编辑任务",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-014",
+      "category": "异常/恢复",
+      "name": "复制/停止/删除与冲突",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-015",
+      "category": "异常/恢复",
+      "name": "账户暂停/急停/安全联锁",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-016",
+      "category": "异常/恢复",
+      "name": "任务有效期已过/休市提交",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "mapped",
+      "pactum_scenarios": [
+        "crash_after_broker_accept",
+        "crash_submit_after_commit"
+      ],
+      "difference": "pactum 崩溃/恢复 P0 回放（Hooks 子进程 re-abort + restart/assert）覆盖等价重启恢复语义；具体业务动作按 05/06 调整。"
+    },
+    {
+      "id": "ERR-017",
+      "category": "异常/恢复",
+      "name": "日志/错误提示与重试",
+      "source_priority": "P2",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "ERR-018",
+      "category": "异常/恢复",
+      "name": "模拟器接口契约异常",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 按 05/06 定义 pending_submit、unknown 认领、崩溃恢复、账户重登与限流；以 engine/store Hooks 崩溃回放与集成测试覆盖。"
+    },
+    {
+      "id": "UI-001",
+      "category": "UI/账户",
+      "name": "任务列表类型/方向/状态标签",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-002",
+      "category": "UI/账户",
+      "name": "T0 第一腿高亮",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-003",
+      "category": "UI/账户",
+      "name": "T0 第二腿高亮",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-004",
+      "category": "UI/账户",
+      "name": "任务详情概览/最近动作/时间线",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-005",
+      "category": "UI/账户",
+      "name": "分时图 B/S 普通点",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-006",
+      "category": "UI/账户",
+      "name": "分时图失效点灰色",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-007",
+      "category": "UI/账户",
+      "name": "分时图触发点星标不变",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-008",
+      "category": "UI/账户",
+      "name": "自选行情 T0 全局开关开",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-009",
+      "category": "UI/账户",
+      "name": "自选行情 T0 全局开关关",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-010",
+      "category": "UI/账户",
+      "name": "切换分组/离开自选行情页",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-011",
+      "category": "UI/账户",
+      "name": "全局配置入口",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-012",
+      "category": "UI/账户",
+      "name": "通知能力移除",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-013",
+      "category": "UI/账户",
+      "name": "任务列表/详情跨日与历史",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-014",
+      "category": "UI/账户",
+      "name": "订单/成交/委托历史显示",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "ACCT-001",
+      "category": "UI/账户",
+      "name": "买入资金与持仓一致性",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "ACCT-002",
+      "category": "UI/账户",
+      "name": "卖出持仓与可卖一致性",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "ACCT-003",
+      "category": "UI/账户",
+      "name": "T0 两腿与平回后资金/持仓恢复",
+      "source_priority": "P0",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "ACCT-004",
+      "category": "UI/账户",
+      "name": "手动确认与账户",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "ACCT-005",
+      "category": "UI/账户",
+      "name": "多任务/多标的并行一致",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "ACCT-006",
+      "category": "UI/账户",
+      "name": "重启后账户/订单一致性",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "ACCT-007",
+      "category": "UI/账户",
+      "name": "收益字段与展示一致",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "ACCT-008",
+      "category": "UI/账户",
+      "name": "边界数量取整与最小单位",
+      "source_priority": "P1",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    },
+    {
+      "id": "UI-015",
+      "category": "UI/账户",
+      "name": "加载/失败/空态与提示",
+      "source_priority": "P2",
+      "source_status": "[x] PASS",
+      "status": "intentional_difference",
+      "pactum_scenarios": [],
+      "difference": "pactum 交付无头 API 服务，不包含 redshift-x 桌面客户端 UI/展示层；账户与事件一致性由 API/Store 测试覆盖。"
+    }
+  ]
+}

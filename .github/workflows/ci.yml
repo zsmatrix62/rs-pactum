@@ -31,6 +31,15 @@ jobs:
           version: v2.1.6
       - name: mod verify
         run: go mod verify && go mod tidy -diff
+      - name: requirements + redshift baseline gate
+        run: |
+          go test ./internal/testkit -run 'Test(RequirementTraceability|RedshiftBaselineMappingGate)$' -count=1
+          python3 scripts/traceability_report.py
+      - name: upload traceability matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: traceability-matrix
+          path: traceability-matrix.md
       - name: build static
         env:
           CGO_ENABLED: "0"
@@ -54,6 +63,7 @@ jobs:
         image: mysql:8.0
         env:
           MYSQL_ROOT_PASSWORD: root
+          MYSQL_ROOT_HOST: "%"
           MYSQL_DATABASE: pactum_test
           MYSQL_USER: pactum
           MYSQL_PASSWORD: pactum
@@ -64,6 +74,8 @@ jobs:
           --health-interval=5s --health-timeout=5s --health-retries=20
     env:
       PACTUM_TEST_MYSQL_DSN: "pactum:pactum@tcp(127.0.0.1:3306)/pactum_test?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4"
+      PACTUM_TEST_ADMIN_DSN: "root:root@tcp(127.0.0.1:3306)/?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4"
+      PACTUM_TEST_RUN_ID: "ci${{ github.run_number }}"
       PACTUM_TEST_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v4
@@ -71,8 +83,17 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: integration tests (real MySQL, race)
-        run: go test -race -count=1 -p 1 -timeout 10m ./internal/store ./internal/engine ./internal/api ./internal/account
+      - name: integration tests (real MySQL, race, per-worker isolated DBs)
+        run: go test -race -count=1 -p 1 -timeout 10m -coverprofile=coverage.out ./internal/contract ./internal/pricing ./internal/account ./internal/engine ./internal/store ./internal/api ./internal/market/... ./internal/broker/...
+      - name: coverage report (core >=80% warning)
+        run: scripts/coverage_report.sh coverage.out coverage-summary.txt
+      - name: upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage.out
+            coverage-summary.txt
       - name: replay DSL + subprocess crash scenarios
         run: go test -count=1 -timeout 5m ./internal/engine -run '^TestReplayManifestScenarios$'
       - name: migration dry-run

@@ -99,3 +99,98 @@ func TestRequirementTraceability(t *testing.T) {
 		t.Fatalf("replay manifest must include subprocess crash scenarios, got %d", crashScenarios)
 	}
 }
+
+func TestRedshiftBaselineMappingGate(t *testing.T) {
+	root := filepath.Join("..", "..")
+	raw, err := os.ReadFile(filepath.Join(root, "testdata", "replay", "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Scenarios []struct {
+			ID string `json:"id"`
+		} `json:"scenarios"`
+		RedshiftBaseline struct {
+			File         string `json:"file"`
+			Repository   string `json:"repository"`
+			Commit       string `json:"commit"`
+			TotalEntries int    `json:"total_entries"`
+		} `json:"redshift_baseline"`
+	}
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.RedshiftBaseline.Repository != "redshift-x" || len(manifest.RedshiftBaseline.Commit) != 40 || manifest.RedshiftBaseline.TotalEntries != 153 {
+		t.Fatalf("invalid baseline metadata: %+v", manifest.RedshiftBaseline)
+	}
+	scenarios := map[string]bool{}
+	for _, sc := range manifest.Scenarios {
+		scenarios[sc.ID] = true
+	}
+	baseRaw, err := os.ReadFile(filepath.Join(root, "testdata", "replay", manifest.RedshiftBaseline.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var baseline struct {
+		SchemaVersion int `json:"schema_version"`
+		Source        struct {
+			Repository   string `json:"repository"`
+			Commit       string `json:"commit"`
+			SourceFile   string `json:"source_file"`
+			TotalEntries int    `json:"total_entries"`
+		} `json:"source"`
+		Entries []struct {
+			ID              string   `json:"id"`
+			Category        string   `json:"category"`
+			Name            string   `json:"name"`
+			SourceStatus    string   `json:"source_status"`
+			Status          string   `json:"status"`
+			PactumScenarios []string `json:"pactum_scenarios"`
+			Difference      string   `json:"difference"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(baseRaw, &baseline); err != nil {
+		t.Fatal(err)
+	}
+	if baseline.SchemaVersion != 1 || baseline.Source.Repository != "redshift-x" || baseline.Source.Commit != manifest.RedshiftBaseline.Commit || baseline.Source.TotalEntries != 153 {
+		t.Fatalf("invalid baseline source: %+v", baseline.Source)
+	}
+	seen := map[string]bool{}
+	mapped, diffs, pending := 0, 0, 0
+	for _, e := range baseline.Entries {
+		if e.ID == "" || seen[e.ID] || e.Category == "" || e.Name == "" || e.SourceStatus == "" {
+			t.Fatalf("invalid baseline entry: %+v", e)
+		}
+		seen[e.ID] = true
+		switch e.Status {
+		case "mapped":
+			mapped++
+			if len(e.PactumScenarios) == 0 {
+				t.Fatalf("mapped entry %s lacks pactum scenarios", e.ID)
+			}
+			for _, sid := range e.PactumScenarios {
+				if !scenarios[sid] {
+					t.Fatalf("entry %s references unknown replay scenario %s", e.ID, sid)
+				}
+			}
+		case "intentional_difference":
+			diffs++
+			if strings.TrimSpace(e.Difference) == "" {
+				t.Fatalf("intentional difference %s lacks explanation", e.ID)
+			}
+		case "pending":
+			pending++
+		default:
+			t.Fatalf("entry %s has invalid status %q", e.ID, e.Status)
+		}
+	}
+	if len(seen) != 153 || len(baseline.Entries) != 153 {
+		t.Fatalf("baseline entries = %d unique=%d, want 153", len(baseline.Entries), len(seen))
+	}
+	if pending != 0 {
+		t.Fatalf("baseline has %d pending entries; CI gate requires 0", pending)
+	}
+	if mapped == 0 || diffs == 0 {
+		t.Fatalf("baseline mapping incomplete: mapped=%d differences=%d", mapped, diffs)
+	}
+}

@@ -16,7 +16,7 @@
 | 模拟盘 e2e | `test/e2e/miaoxiang_test.go`（`//go:build integration`） | 真实妙想接口；dedicated 测试账户；不进默认 CI，缺凭据不得报通过 |
 | 测试辅助 | `internal/testkit`（仅测试工具） | 建库/夹具/启动完整栈/捕获 slog 与 canary；不承载业务规则；fakes 仍在 `internal/broker/fake`、`internal/market/fake`，假时钟在 `internal/clock` |
 
-- `-short` 跳过 MySQL/回放/e2e/长 fuzz，保留纯单测；并行用例使用独立库或每 worker 共享库 + 唯一键/账户范围隔离。
+- `-short` 跳过 MySQL/回放/e2e/长 fuzz，保留纯单测；并行用例使用独立库或每 worker 共享库 + 唯一键/账户范围隔离。CI MySQL job 生成 `coverage.out` 并运行 `scripts/coverage_report.sh`（核心包函数覆盖均值 <80% 输出 warning，不设硬阈值）上传报告；static job 运行需求/基线门禁并上传追溯矩阵。
 - 根 `testdata/`：`{emtl,miaoxiang}/` 放响应样本（从 `emtl-rs`/`miaoxiang.rs` 测试提取）；`requirements.json` 需求登记；`replay/` 放场景与 manifest（**唯一路径**，不再使用 `internal/engine/testdata/replay/`）。
 
 ## 假实现与确定性
@@ -25,7 +25,7 @@
 - **`market/fake`**：`map[Symbol]Quote/SecurityInfo`、日历集合、按调用返回错误/缺字段/停牌/涨跌停边界。
 - **`clock` 假时钟**：`Now/Set/Advance` + 手动触发定时器/节拍；推进 08:30/09:30/11:30/13:00/14:57/15:00/跨日驱动调度；不另建 `clock/fake` 包。
 - **MySQL 测试库**：`PACTUM_TEST_MYSQL_DSN`（CI service 或本地 Compose，**不引 testcontainers**）。本地无 DSN 时集成测试显式 skip；**CI 设 `PACTUM_TEST_REQUIRE_DB=1`，DSN 缺失即失败**。
-  - 首次建模板库跑全部迁移；子库按 `SHOW TABLES` **复制全表**并校验表数量，不硬编码表清单；库名带 `pactum_test_<runid>_` 前缀，启动与定时清理超 TTL 的残留库，单测设超时。
+  - 首次建模板库跑全部迁移；子库按 `SHOW TABLES` **复制全表**并校验表数量，不硬编码表清单；库名带 `pactum_test_<runid>_` 前缀，启动与定时清理超 TTL 的残留库，单测设超时。实现位于 `internal/testkit/isolate.go`：设置 `PACTUM_TEST_ADMIN_DSN` 时每个测试进程创建独立 worker 库（模板 `pactum_test_tpl_<runid>` → 复制全表 → 校验表数），CI/nightly MySQL service 使用 root admin DSN；本地共享实例无建库权限时回退共享库串行（`-p 1`），该受控例外记录于 decisions。
   - 普通用例可用每 worker 共享库 + 唯一键/账户范围隔离；**engine 扫描类（全局查询/到期/日终/核对/认领）与并发/锁用例必须用独立库并真实提交**（回滚夹具会隐藏行锁与串扰）。
 - **API harness**：`{URL, Store, Broker, Market, Clock, LogBuf}`；辅助发送请求、断言状态码/错误体；canary 哨兵写入 API Key/密码/密文走正常、校验失败、登录失败、券商报错、panic、审计截断、轮换路径，断言响应/日志/审计/事件不含哨兵、完整 Authorization/密文及其 base64。
 - **确定性**：回放注入固定 Clock + 确定性 ID 生成器（计数器+场景前缀）；`IDGen` 与崩溃 `Hooks` 为包内测试可见注入点（经 `export_test.go` 或非导出选项设置，生产构建恒为 nil、零开销）。
@@ -48,7 +48,7 @@
   ```
 - **断言只表达设计不变量，不复制业务规则**：`Submit` 调用次数 ≤1（accepted 恰好 1 次、重启后重新提交 0 次）、`broker_order_id` 唯一、`unknown` 期间契约保持 `paused`、已接受次数 ≤ `max_count`、卖出量 ≤ 可卖、终态同事务释放方向、事件按 `(type, 关键 ID)` 子序列匹配且游标不漏、计数与信号结果自洽、审计存在且脱敏；避免全量 golden 快照。
 - 场景覆盖 `10-verification` 全部必测项（崩溃窗口、unknown 认领、未发出 `pending_submit`、撤单竞态/异步、跨日/队列、方向占用、金额精度、日历 fail-closed、会话重登、并发幂等、时间/锁竞态）。
-- **redshift-x 既有基线映射**：在 `manifest.json` 固定源仓库与 commit、153 条来源清单 ID 及每条状态（映射到 pactum 场景 ID / 有意差异 / 待处理）与差异说明；**CI 对 `pending` 项失败**，映射场景必须全部运行并归档报告（不搬业务代码）。
+- **redshift-x 既有基线映射**：`manifest.json` 的 `redshift_baseline` 固定源仓库/commit/153 条清单，明细见 `testdata/replay/redshift_baseline.json`（每条 `mapped` / `intentional_difference` / `pending` + 差异说明）；`TestRedshiftBaselineMappingGate` 与 `scripts/traceability_report.py` 在 CI 对 `pending` 失败、校验 mapped 场景存在，并归档 `traceability-matrix.md`。
 - **pactum 新场景**：按 `01`–`09` 全量重写，manifest 记 `refs`（`REQ-*`）、`priority: P0|P1`。
 - **需求登记与追溯**：`testdata/requirements.json` 人工维护稳定 `REQ-*` ID（对应设计章节/锚点）；各层测试/场景以 `// @req REQ-...`（或场景 manifest `refs`）登记；**不从 Markdown 自动抽取**。`TestTraceability` 校验：每条需求至少一条映射或显式豁免（附原因与期限）、P0 映射存在、引用测试存在；CI 生成追溯矩阵报告并上传，**缺映射/豁免过期即失败**；P0 用例不得被 `t.Skip` 跳过。
 - P0 集合由 registry/测试元数据聚合到报告（不依赖子测试名），P0 = 设计 10 验收五条 + 安全/迁移硬门禁；P1 提示性，非 P0 失败需列原因与处理。
@@ -89,7 +89,7 @@
 - 真实网络一律 `//go:build integration`，**PR 不跑**；仅 main/tag 的定时/`workflow_dispatch` + environment 审批；**禁止 `pull_request_target` 或任意分支手动触发获取 secrets**。
 - 凭据仅经 CI secret store → 环境变量注入；测试内密文写隔离测试库；使用**专用测试账户**，测试库/数据带 TTL 清理（崩溃后仍可清）；日志/制品/canary 断言不含 API Key/Authorization/密文。
 - **缺凭据/跳过在 nightly 不算通过**：nightly 缺凭据直接失败或明确标“未验证”（不得绿）；发布要求最近一次 e2e 成功或书面豁免。
-- 覆盖（对应设计 10）：开户/重开、契约创建、信号 accepted/rejected/queued、下单、成交/部分成交、撤单确认、委托查询、事件轮询、账户状态、重启自动恢复、账户离线/重登、跨调用方隔离、妙想能力口径（无会话/无客户端委托号/无逐笔成交）、测试后清理。
+- 覆盖（对应设计 10）：开户/重开、契约创建、信号 accepted/rejected/queued、下单、成交/部分成交、撤单确认、委托查询、事件轮询、账户状态、重启自动恢复、账户离线/重登、跨调用方隔离、妙想能力口径（无会话/无客户端委托号/无逐笔成交）、测试后清理。CI 中以确定性 stub 券商 + 真实 MySQL/API handler 跑 `TestMiaoxiangFullFlowAPIServer`；真实网络全流程 `TestMiaoxiangRealSimulatedFlow` 需设置 `PACTUM_MIAOXIANG_FULL_E2E=1` 及 `PACTUM_MIAOXIANG_API_KEY`、`PACTUM_MIAOXIANG_E2E_SYMBOL`、`PACTUM_MIAOXIANG_E2E_LIMIT_CENTS`、`PACTUM_MIAOXIANG_E2E_QUANTITY`（nightly e2e job 已接线，缺凭据/参数按文档硬失败）。
 - **EMTL 实盘绝不连**（仅协议层/fake/样本）；妙想 e2e 用测试账户，结果留档。
 
 ## 质量门禁与分支策略
