@@ -140,7 +140,7 @@ func (s *Store) CreateContract(ctx context.Context, in NewContract) (CreateResul
 		return CreateResult{}, err
 	}
 	var result CreateResult
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		// Lock callers first for event sequence and caller existence.
 		if err := lockCallerRowTx(ctx, tx, in.CallerID); err != nil {
 			return err
@@ -197,7 +197,7 @@ func (s *Store) CreateContract(ctx context.Context, in NewContract) (CreateResul
 				Symbol     contract.Symbol       `json:"symbol"`
 			}{in.ContractID, in.Spec.Type, in.Spec.Symbol})
 		}
-		if err := appendAuditTx(ctx, tx, AuditInput{CallerID: &in.CallerID, AccountKey: &in.Spec.AccountKey, ContractID: &in.ContractID, Kind: contract.AuditContractCreated, Payload: auditPayload, At: in.Now}); err != nil {
+		if err := s.appendAuditTx(ctx, tx, AuditInput{CallerID: &in.CallerID, AccountKey: &in.Spec.AccountKey, ContractID: &in.ContractID, Kind: contract.AuditContractCreated, Payload: auditPayload, At: in.Now}); err != nil {
 			return err
 		}
 		result = CreateResult{Created: true, Contract: c}
@@ -406,7 +406,7 @@ func (s *Store) ContractCounts(ctx context.Context, contractID contract.Contract
 // ControlContract atomically executes pause/resume/terminate using a pure decider.
 func (s *Store) ControlContract(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID, now time.Time, decide func(contract.Contract, int64) (ControlDecision, error)) (contract.Contract, error) {
 	var out contract.Contract
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockCallerRowTx(ctx, tx, callerID); err != nil {
 			return err
 		}
@@ -458,7 +458,7 @@ func (s *Store) ControlContract(ctx context.Context, callerID contract.CallerID,
 			ContractID contract.ContractID     `json:"contract_id"`
 			Status     contract.ContractStatus `json:"status"`
 		}{contractID, c.Status})
-		if err := appendAuditTx(ctx, tx, AuditInput{CallerID: &callerID, AccountKey: &c.Spec.AccountKey, ContractID: &contractID, Kind: contract.AuditContractControl, Payload: payload, At: now}); err != nil {
+		if err := s.appendAuditTx(ctx, tx, AuditInput{CallerID: &callerID, AccountKey: &c.Spec.AccountKey, ContractID: &contractID, Kind: contract.AuditContractControl, Payload: payload, At: now}); err != nil {
 			return err
 		}
 		out = c

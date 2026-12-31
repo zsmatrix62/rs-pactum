@@ -10,7 +10,7 @@ import (
 )
 
 func TestSnapshotAssetsPositionsFallbackAndClamp(t *testing.T) {
-	body := `{"Status":0,"Count":1,"Data":[{"Kyzj":"20180.75","positions":[{"Zqdm":"001390","Zqsl":"1500","Sssl":"1000"},{"Zqdm":"002398","Zqsl":"8000","Sssl":"0","Kysl":"8000"},{"Zqdm":"600519","Zqsl":"100","Kysl":"","Sssl":"150"},{"Zqdm":"600000","Zqsl":"50","Kysl":"-5","Sssl":"10"},{"Zqdm":"bad","Zqsl":"10","Kysl":"10"}]}]}`
+	body := `{"Status":0,"Count":1,"Data":[{"Kyzj":"20180.75","positions":[{"Zqdm":"001390","Zqsl":"1500","Sssl":"1000"},{"Zqdm":"002398","Zqsl":"8000","Sssl":"0","Kysl":"8000"},{"Zqdm":"600519","Zqsl":"100","Kysl":"","Sssl":"150"},{"Zqdm":"600000","Zqsl":"50","Kysl":"-5","Sssl":"10"}]}]}`
 	a, _, log := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, body)
 	}, "K1")
@@ -74,6 +74,8 @@ func TestSnapshotErrors(t *testing.T) {
 		{"status-minus1", `{"Status":-1,"Message":"bad"}`, 200, broker.ErrBrokerAPI},
 		{"status-minus2", `{"Status":-2}`, 200, broker.ErrSessionExpired},
 		{"http500", "oops", 500, broker.ErrBrokerAPI},
+		{"bad-position-symbol", `{"Status":0,"Data":[{"Kyzj":"1.00","positions":[{"Zqdm":"bad","Zqsl":"10","Kysl":"10"}]}]}`, 200, broker.ErrDecode},
+		{"invalid-sellable", `{"Status":0,"Data":[{"Kyzj":"1.00","positions":[{"Zqdm":"600519","Zqsl":"10","Kysl":"abc"}]}]}`, 200, broker.ErrDecode},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

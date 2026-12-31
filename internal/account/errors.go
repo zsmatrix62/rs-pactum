@@ -21,6 +21,8 @@ func (e *LoginFailedError) Error() string {
 	return "account login failed"
 }
 
+func (e *LoginFailedError) Unwrap() error { return e.Cause }
+
 type RateLimitError struct {
 	RetryAfter time.Duration
 }
@@ -38,6 +40,8 @@ func (e *BrokerUnavailableError) Error() string {
 	}
 	return "broker unavailable"
 }
+
+func (e *BrokerUnavailableError) Unwrap() error { return e.Err }
 
 type AccountOfflineError struct {
 	Reason      broker.OfflineReason

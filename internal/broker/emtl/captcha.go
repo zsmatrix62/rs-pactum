@@ -13,8 +13,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -45,7 +48,7 @@ func (s FixedCodeSolver) Solve(_ context.Context, _ []byte) (string, error) {
 	return s.Code, nil
 }
 
-// UnavailableSolver is the default placeholder when OCR is not configured.
+// UnavailableSolver is the default solver when OCR is not configured.
 type UnavailableSolver struct{}
 
 func (UnavailableSolver) Solve(_ context.Context, _ []byte) (string, error) {
@@ -148,6 +151,33 @@ type SidecarSolver struct {
 	consecutiveInvalid  int
 }
 
+func validateUnixSocket(socket string) error {
+	if socket == "" {
+		return fmt.Errorf("%w: empty unix socket", ErrUnavailable)
+	}
+	dirInfo, err := os.Stat(filepath.Dir(socket))
+	if err != nil {
+		return fmt.Errorf("%w: stat socket dir: %v", ErrTransient, err)
+	}
+	if !dirInfo.IsDir() || dirInfo.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%w: insecure socket directory permissions", ErrUnavailable)
+	}
+	info, err := os.Lstat(socket)
+	if err != nil {
+		return fmt.Errorf("%w: stat socket: %v", ErrTransient, err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("%w: path is not a unix socket", ErrUnavailable)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("%w: unix socket permissions must be <=0600", ErrUnavailable)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("%w: unix socket owner mismatch", ErrUnavailable)
+	}
+	return nil
+}
+
 func NewSidecarSolver(cfg SidecarConfig) *SidecarSolver {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -182,6 +212,10 @@ func NewSidecarSolver(cfg SidecarConfig) *SidecarSolver {
 	}
 	if strings.TrimSpace(cfg.Socket) != "" {
 		socket := strings.TrimSpace(cfg.Socket)
+		if err := validateUnixSocket(socket); err != nil {
+			s.configErr = err
+			return s
+		}
 		s.baseURL = "http://unix"
 		tr := &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -207,12 +241,15 @@ func NewSidecarSolver(cfg SidecarConfig) *SidecarSolver {
 		s.configErr = fmt.Errorf("%w: invalid sidecar URL", ErrUnavailable)
 		return s
 	}
-	if u.Scheme == "http" {
-		host := u.Hostname()
-		if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-			s.configErr = fmt.Errorf("%w: non-loopback HTTP sidecar URL", ErrUnavailable)
-			return s
-		}
+	host := u.Hostname()
+	loopback := host == "127.0.0.1" || host == "::1" || host == "localhost"
+	if u.Scheme == "http" && !loopback {
+		s.configErr = fmt.Errorf("%w: non-loopback HTTP sidecar URL", ErrUnavailable)
+		return s
+	}
+	if u.Scheme == "https" && !loopback && strings.TrimSpace(cfg.Token) == "" {
+		s.configErr = fmt.Errorf("%w: remote HTTPS sidecar requires token", ErrUnavailable)
+		return s
 	}
 	s.baseURL = strings.TrimRight(rawURL, "/")
 	var hc *http.Client

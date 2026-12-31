@@ -80,11 +80,12 @@ type storedCreds struct {
 // Client is an in-memory EMTL protocol client. Each instance has its own
 // cookie jar and validate key.
 type Client struct {
-	endpoints   Endpoints
-	httpClient  *http.Client
-	captchaHTTP *http.Client
-	captcha     CaptchaSolver
-	sleep       func(context.Context, time.Duration) error
+	endpoints      Endpoints
+	httpClient     *http.Client
+	captchaHTTP    *http.Client
+	captcha        CaptchaSolver
+	sleep          func(context.Context, time.Duration) error
+	captchaTimeout time.Duration
 
 	mu          sync.Mutex
 	validateKey string
@@ -128,6 +129,10 @@ func NewClient(cfg ClientConfig) *Client {
 		base = &http.Client{}
 	}
 	jar, _ := cookiejar.New(nil)
+	captchaTimeout := cfg.CaptchaTimeout
+	if captchaTimeout <= 0 {
+		captchaTimeout = 3 * time.Second
+	}
 	sessionClient := *base
 	sessionClient.Jar = jar
 	if cfg.Timeout > 0 || sessionClient.Timeout <= 0 {
@@ -147,11 +152,12 @@ func NewClient(cfg ClientConfig) *Client {
 		sleeper = defaultSleep
 	}
 	return &Client{
-		endpoints:   newEndpoints(baseURL),
-		httpClient:  &sessionClient,
-		captchaHTTP: &captchaClient,
-		captcha:     solver,
-		sleep:       sleeper,
+		endpoints:      newEndpoints(baseURL),
+		httpClient:     &sessionClient,
+		captchaHTTP:    &captchaClient,
+		captcha:        solver,
+		sleep:          sleeper,
+		captchaTimeout: captchaTimeout,
 	}
 }
 
@@ -734,7 +740,6 @@ func classifyLoginBody(body []byte) *Error {
 
 func (c *Client) loginWithDurationAttempts(ctx context.Context, username, password string, duration, maxAttempts int) (key string, err error) {
 	username = strings.TrimSpace(username)
-	password = strings.TrimSpace(password)
 	if duration <= 0 {
 		duration = 180
 	}
@@ -794,7 +799,7 @@ func (c *Client) loginWithDurationAttempts(ctx context.Context, username, passwo
 			return "", e
 		}
 
-		solveCtx, cancelSolve := context.WithTimeout(loginCtx, 3*time.Second)
+		solveCtx, cancelSolve := context.WithTimeout(loginCtx, c.captchaTimeout)
 		code, solveErr := c.captcha.Solve(solveCtx, image)
 		cancelSolve()
 		if solveErr != nil {

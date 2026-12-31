@@ -81,7 +81,7 @@ func (s *Store) AcceptSignal(ctx context.Context, callerID contract.CallerID, co
 		receipt SignalRow
 		plan    contract.SignalPlan
 	)
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		// Lock pctm_callers row first to establish event sequence order.
 		if err := lockCallerRowTx(ctx, tx, callerID); err != nil {
 			return err
@@ -123,7 +123,7 @@ func (s *Store) AcceptSignal(ctx context.Context, callerID contract.CallerID, co
 		if plan.Action == contract.SignalActionKeep {
 			return nil
 		}
-		receipt, err = applySignalPlanTx(ctx, tx, callerID, c, input, now, &plan, nil)
+		receipt, err = s.applySignalPlanTx(ctx, tx, callerID, c, input, now, &plan, nil)
 		return err
 	})
 	if err != nil {
@@ -150,7 +150,7 @@ func getSignalTx(ctx context.Context, tx *sql.Tx, callerID contract.CallerID, si
 	return scanSignal(row)
 }
 
-func applySignalPlanTx(ctx context.Context, tx *sql.Tx, callerID contract.CallerID, c contract.Contract, input contract.SignalInput, now time.Time, plan *contract.SignalPlan, queued *SignalRow) (SignalRow, error) {
+func (s *Store) applySignalPlanTx(ctx context.Context, tx *sql.Tx, callerID contract.CallerID, c contract.Contract, input contract.SignalInput, now time.Time, plan *contract.SignalPlan, queued *SignalRow) (SignalRow, error) {
 	var receipt SignalRow
 	var evType contract.EventType
 	var evData contract.SignalEventData
@@ -278,7 +278,7 @@ func applySignalPlanTx(ctx context.Context, tx *sql.Tx, callerID contract.Caller
 		kind = contract.AuditSignalQueued
 	}
 	signalID := string(input.SignalID)
-	if err := appendAuditTx(ctx, tx, AuditInput{CallerID: &callerID, AccountKey: &c.Spec.AccountKey, ContractID: &c.ContractID, OrderID: receipt.OrderID, SignalID: &signalID, Kind: kind, Payload: auditPayload, At: now}); err != nil {
+	if err := s.appendAuditTx(ctx, tx, AuditInput{CallerID: &callerID, AccountKey: &c.Spec.AccountKey, ContractID: &c.ContractID, OrderID: receipt.OrderID, SignalID: &signalID, Kind: kind, Payload: auditPayload, At: now}); err != nil {
 		return SignalRow{}, err
 	}
 	return receipt, nil
@@ -287,7 +287,7 @@ func applySignalPlanTx(ctx context.Context, tx *sql.Tx, callerID contract.Caller
 // Dequeue locks the queue head and applies an engine decider.
 func (s *Store) Dequeue(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID, now time.Time, tradeDate string, decide DequeueDecider) (DequeueResult, error) {
 	var out DequeueResult
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockCallerRowTx(ctx, tx, callerID); err != nil {
 			return err
 		}
@@ -330,7 +330,7 @@ func (s *Store) Dequeue(ctx context.Context, callerID contract.CallerID, contrac
 			return nil
 		}
 		input := contract.SignalInput{CallerID: callerID, SignalID: head.SignalID, ContractID: contractID, Kind: head.Kind, OccurredAt: head.OccurredAt, ExpiresAt: head.ExpiresAt}
-		if _, err := applySignalPlanTx(ctx, tx, callerID, c, input, now, &plan, &head); err != nil {
+		if _, err := s.applySignalPlanTx(ctx, tx, callerID, c, input, now, &plan, &head); err != nil {
 			return err
 		}
 		return nil
@@ -403,7 +403,7 @@ func (s *Store) DropExpiredQueued(ctx context.Context, now time.Time, limit int)
 	changed := 0
 	for _, c := range cands {
 		var didChange bool
-		err := s.withTx(ctx, func(tx *sql.Tx) error {
+		err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			var callerID contract.CallerID
 			var accountKey contract.AccountKey
 			var contractStr string
@@ -441,7 +441,7 @@ func (s *Store) DropExpiredQueued(ctx context.Context, now time.Time, limit int)
 				return err
 			}
 			sid := string(sig.SignalID)
-			if err := appendAuditTx(ctx, tx, AuditInput{CallerID: &callerID, AccountKey: &accountKey, ContractID: &sig.ContractID, SignalID: &sid, Kind: contract.AuditSignalRejected, Payload: mustJSON(ev), At: now}); err != nil {
+			if err := s.appendAuditTx(ctx, tx, AuditInput{CallerID: &callerID, AccountKey: &accountKey, ContractID: &sig.ContractID, SignalID: &sid, Kind: contract.AuditSignalRejected, Payload: mustJSON(ev), At: now}); err != nil {
 				return err
 			}
 			didChange = true

@@ -280,6 +280,15 @@ func (o *Order) UnmarshalJSON(b []byte) error {
 	if priceDec < 0 || priceDec > 3 {
 		return errors.New("invalid priceDec")
 	}
+	price := int64(*w.Price)
+	if price < 0 {
+		return errors.New("negative price")
+	}
+	if price > 0 {
+		if _, err := scaledPriceToCents(price, priceDec); err != nil {
+			return err
+		}
+	}
 	count := int64(*w.Count)
 	filled := int64(*w.TradeCount)
 	if count < 0 || filled < 0 || filled > count {

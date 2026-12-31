@@ -245,6 +245,9 @@ func (c *Client) Quote(ctx context.Context, symbol string) (market.Quote, error)
 	if err != nil {
 		return market.Quote{}, err
 	}
+	if ask1 < 0 || bid1 < 0 {
+		return market.Quote{}, fmt.Errorf("%w: negative bid/ask for %s", ErrDecode, symbol)
+	}
 	now := c.clock.Now()
 	return market.Quote{
 		Symbol:     symbol,
@@ -531,8 +534,8 @@ func (c *Client) roundTrip(ctx context.Context, conn net.Conn, packet []byte, al
 	}
 	zipSize := int(binary.LittleEndian.Uint16(header[12:14]))
 	unzipSize := int(binary.LittleEndian.Uint16(header[14:16]))
-	if zipSize > maxFrameBytes {
-		return nil, fmt.Errorf("%w: response frame too large: %d", ErrDecode, zipSize)
+	if unzipSize > maxFrameBytes {
+		return nil, fmt.Errorf("%w: response frame too large: %d", ErrDecode, unzipSize)
 	}
 	body := make([]byte, zipSize)
 	if zipSize > 0 {
@@ -581,6 +584,9 @@ func ctxError(err error) error {
 func mapNetError(ctx context.Context, op string, err error) error {
 	if ctx.Err() != nil {
 		return ctxError(ctx.Err())
+	}
+	if dl, ok := ctx.Deadline(); ok && !time.Now().Before(dl) {
+		return ctxError(context.DeadlineExceeded)
 	}
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {

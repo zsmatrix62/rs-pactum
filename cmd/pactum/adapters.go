@@ -37,9 +37,10 @@ func buildBrokerFactory(cfg *config.Config, clk clock.Clock) (account.Factory, e
 		})
 	}
 	emtlCfg := emtl.Config{
-		BaseURL: cfg.Brokers.EMTL.BaseURL,
-		Timeout: cfg.Brokers.EMTL.Timeout.D(),
-		Captcha: solver,
+		BaseURL:        cfg.Brokers.EMTL.BaseURL,
+		Timeout:        cfg.Brokers.EMTL.Timeout.D(),
+		Captcha:        solver,
+		CaptchaTimeout: cfg.OCR.Timeout.D(),
 	}
 	miaoCfg := miaoxiang.Config{
 		BaseURL: cfg.Brokers.Miaoxiang.BaseURL,
@@ -72,10 +73,7 @@ type serveFileLock struct {
 }
 
 func acquireServeFileLock() (*serveFileLock, error) {
-	path := os.Getenv("PACTUM_SERVE_LOCK")
-	if path == "" {
-		path = "/run/pactum/serve.lock"
-	}
+	path := "/run/pactum/serve.lock"
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return nil, err
 	}

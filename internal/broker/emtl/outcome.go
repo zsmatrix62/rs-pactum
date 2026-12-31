@@ -82,9 +82,11 @@ func parseOrderOutcome(data []byte) (*OrderOutcome, error) {
 	}
 
 	errcodeOK := resp.Errcode == nil || !resp.Errcode.Valid || resp.Errcode.Value == 0
-	statusSuccess := resp.Status != nil && resp.Status.Valid && resp.Status.Value == 0
-	retcodeSuccess := resp.Retcode != nil && resp.Retcode.Valid && resp.Retcode.Value == 0
-	success := errcodeOK && (statusSuccess || retcodeSuccess)
+	statusPresent := resp.Status != nil && resp.Status.Valid
+	retcodePresent := resp.Retcode != nil && resp.Retcode.Valid
+	statusOK := !statusPresent || resp.Status.Value == 0
+	retcodeOK := !retcodePresent || resp.Retcode.Value == 0
+	success := errcodeOK && (statusPresent || retcodePresent) && statusOK && retcodeOK
 
 	message := strings.TrimSpace(string(resp.Error))
 	if message == "" && resp.Message != nil {

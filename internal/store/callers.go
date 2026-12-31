@@ -42,7 +42,7 @@ func (s *Store) CallerByAPIKeyHash(ctx context.Context, hash [32]byte) (CallerRo
 }
 
 func (s *Store) CreateCaller(ctx context.Context, callerID contract.CallerID, hash [32]byte, now time.Time) error {
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO pctm_callers(caller_id, api_key_hash, api_key_hash_algo, last_event_seq, created_at, updated_at) VALUES(?,?, 'sha256', 0, ?, ?)`, callerID, hash[:], now.UTC(), now.UTC())
 		if msg, ok := isDup(err); ok {
 			if contains(msg, "uk_callers_api_key") {
@@ -55,7 +55,7 @@ func (s *Store) CreateCaller(ctx context.Context, callerID contract.CallerID, ha
 }
 
 func (s *Store) RotateCallerKey(ctx context.Context, callerID contract.CallerID, hash [32]byte, now time.Time) error {
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE pctm_callers SET api_key_hash=?, api_key_hash_algo='sha256', updated_at=? WHERE caller_id=?`, hash[:], now.UTC(), callerID)
 		if err != nil {
 			if msg, ok := isDup(err); ok {

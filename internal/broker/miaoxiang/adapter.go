@@ -371,17 +371,30 @@ func mapOrder(o Order) (broker.RemoteOrder, bool) {
 		v := *o.AvgPriceCents
 		avg = &v
 	}
+	var limit *broker.PriceCents
+	if int64(o.Price) < 0 {
+		return broker.RemoteOrder{}, false
+	}
+	if int64(o.Price) > 0 {
+		cents, err := scaledPriceToCents(int64(o.Price), int64(o.PriceDec))
+		if err != nil || cents <= 0 {
+			return broker.RemoteOrder{}, false
+		}
+		v := broker.PriceCents(cents)
+		limit = &v
+	}
 	return broker.RemoteOrder{
-		Ref:           broker.OrderRef{ID: string(o.ID), Symbol: sym},
-		Symbol:        sym,
-		Side:          side,
-		Qty:           broker.Qty(count),
-		FilledQty:     broker.Qty(filled),
-		AvgPriceCents: avg,
-		Status:        status,
-		RawStatus:     strconv.FormatInt(rawStatus, 10),
-		RejectReason:  reason,
-		OrderTime:     time.Unix(int64(o.Time), 0).In(beijingLocation),
+		Ref:             broker.OrderRef{ID: strings.TrimSpace(string(o.ID)), Symbol: sym},
+		Symbol:          sym,
+		Side:            side,
+		Qty:             broker.Qty(count),
+		FilledQty:       broker.Qty(filled),
+		LimitPriceCents: limit,
+		AvgPriceCents:   avg,
+		Status:          status,
+		RawStatus:       strconv.FormatInt(rawStatus, 10),
+		RejectReason:    reason,
+		OrderTime:       time.Unix(int64(o.Time), 0).In(beijingLocation),
 	}, true
 }
 
@@ -430,7 +443,7 @@ func (a *Adapter) Orders(ctx context.Context, q broker.OrderQuery) (broker.Order
 			continue
 		}
 		if q.Ref != nil {
-			if ro.Ref.ID != q.Ref.ID {
+			if ro.Ref.ID != strings.TrimSpace(q.Ref.ID) {
 				continue
 			}
 			if refSymbol != "" && ro.Symbol != refSymbol {
@@ -549,7 +562,7 @@ func (a *Adapter) Submit(ctx context.Context, req broker.OrderRequest) (broker.S
 	}
 	return broker.SubmitResult{
 		Outcome: broker.SubmitAccepted,
-		Ref:     broker.OrderRef{ID: data.ID, Symbol: canonical},
+		Ref:     broker.OrderRef{ID: id, Symbol: canonical},
 	}, nil
 }
 
@@ -560,7 +573,8 @@ type cancelPayload struct {
 }
 
 func (a *Adapter) Cancel(ctx context.Context, ref broker.OrderRef) (broker.CancelResult, error) {
-	if strings.TrimSpace(ref.ID) == "" {
+	orderID := strings.TrimSpace(ref.ID)
+	if orderID == "" {
 		return broker.CancelResult{}, &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "Ref.ID required"}
 	}
 	stockCode, _, ok := parseSymbol(ref.Symbol)
@@ -570,7 +584,7 @@ func (a *Adapter) Cancel(ctx context.Context, ref broker.OrderRef) (broker.Cance
 	if a.apiKey == "" {
 		return broker.CancelResult{}, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: errMissingKey.Error()}
 	}
-	payload, marshalErr := json.Marshal(cancelPayload{Type: "order", OrderID: ref.ID, StockCode: stockCode})
+	payload, marshalErr := json.Marshal(cancelPayload{Type: "order", OrderID: orderID, StockCode: stockCode})
 	if marshalErr != nil {
 		return broker.CancelResult{}, &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: sanitizeRaw("encode cancel: "+marshalErr.Error(), a.apiKey)}
 	}

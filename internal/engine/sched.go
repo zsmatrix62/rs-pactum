@@ -16,14 +16,14 @@ func (e *Engine) Start(parent context.Context) error {
 	}
 	runCtx, cancel := context.WithCancel(parent)
 	e.cancel = cancel
+	e.rootCtx = runCtx
 	e.ready.Store(true)
-	e.wg.Add(6)
-	go func() { defer e.wg.Done(); e.recoverLoop(runCtx, rows) }()
-	go func() { defer e.wg.Done(); e.calendarLoop(runCtx) }()
-	go func() { defer e.wg.Done(); e.scanLoop(runCtx) }()
-	go func() { defer e.wg.Done(); e.orderPollLoop(runCtx) }()
-	go func() { defer e.wg.Done(); e.unknownPollLoop(runCtx) }()
-	go func() { defer e.wg.Done(); e.closingLoop(runCtx) }()
+	e.safeGo("recover", func() { e.recoverLoop(runCtx, rows) })
+	e.safeGo("calendar", func() { e.calendarLoop(runCtx) })
+	e.safeGo("scan", func() { e.scanLoop(runCtx) })
+	e.safeGo("order_poll", func() { e.orderPollLoop(runCtx) })
+	e.safeGo("unknown_poll", func() { e.unknownPollLoop(runCtx) })
+	e.safeGo("closing", func() { e.closingLoop(runCtx) })
 	return nil
 }
 
@@ -41,7 +41,6 @@ func (e *Engine) recoverLoop(ctx context.Context, rows []storeAccountRow) {
 			return
 		}
 		if row.LoginLockedAt != nil {
-			e.markRecovered(row.AccountKey)
 			continue
 		}
 		e.recoverAccount(ctx, row.AccountKey)
@@ -61,8 +60,19 @@ func (e *Engine) recoverLoop(ctx context.Context, rows []storeAccountRow) {
 				if row.LoginLockedAt != nil {
 					continue
 				}
+				if e.isRecovered(row.AccountKey) {
+					continue
+				}
 				st := e.acct.State(row.AccountKey)
+				if st.NextRetryAt != nil && e.clk.Now().Before(*st.NextRetryAt) {
+					continue
+				}
 				if st.Status == broker.SessionOnline {
+					if err := e.reconcileAccountStartup(ctx, row.AccountKey); err != nil {
+						e.log.Warn("startup reconcile retry failed", "account_key", row.AccountKey, "error", err)
+						continue
+					}
+					e.markRecovered(row.AccountKey)
 					continue
 				}
 				switch st.OfflineReason {
@@ -96,14 +106,14 @@ func (e *Engine) calendarLoop(ctx context.Context) {
 			}
 			continue
 		}
-		// Check periodically and refresh when coverage becomes insufficient (e.g. next year rollover).
-		ticker := e.clk.NewTicker(time.Hour)
+		wait := e.nextCalendarRefreshTarget(e.clk.Now()).Sub(e.clk.Now())
+		if wait < time.Second {
+			wait = time.Second
+		}
 		select {
 		case <-ctx.Done():
-			ticker.Stop()
 			return
-		case <-ticker.C():
-			ticker.Stop()
+		case <-e.clk.After(wait):
 		}
 	}
 }

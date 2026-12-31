@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"gopkg.in/yaml.v3"
 )
 
@@ -223,14 +225,21 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	if st, err := os.Stat(path); err == nil {
-		if st.Mode().Perm()&0o007 != 0 {
-			return nil, fmt.Errorf("config file %s must not be world-accessible", path)
+		if st.Mode().Perm()&^0o640 != 0 {
+			return nil, fmt.Errorf("config file %s permissions must be <=0640", path)
 		}
 	}
 	cfg := Default()
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(cfg); err != nil {
+		return nil, fmt.Errorf("decode config: %w", err)
+	}
+	var trailing yaml.Node
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("decode config: trailing YAML document")
+		}
 		return nil, fmt.Errorf("decode config: %w", err)
 	}
 	if v := os.Getenv("PACTUM_LOG_LEVEL"); v != "" {
@@ -262,6 +271,14 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.DB.DSN) == "" {
 		return errors.New("db.dsn is required")
 	}
+	if err := validateMySQLDSN(c.DB.DSN); err != nil {
+		return fmt.Errorf("db.dsn: %w", err)
+	}
+	if c.DB.MigrateDSN != "" {
+		if err := validateMySQLDSN(c.DB.MigrateDSN); err != nil {
+			return fmt.Errorf("db.migrate_dsn: %w", err)
+		}
+	}
 	if c.DB.TxTimeout.D() <= 0 || c.DB.TxTimeout.D() > 60*time.Second {
 		return errors.New("db.tx_timeout must be in (0, 60s]")
 	}
@@ -270,6 +287,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Keys.EncryptionFile == "" || c.Keys.FingerprintFile == "" {
 		return errors.New("keys files required")
+	}
+	if c.Keys.EncryptionDefaultKeyID == "" || c.Keys.FingerprintDefaultKeyID == "" {
+		return errors.New("keys.encryption_default_key_id and keys.fingerprint_default_key_id are required")
 	}
 	if c.Keys.FuyaoAPIKeyFile == "" {
 		return errors.New("keys.fuyao_api_key_file required")
@@ -308,6 +328,9 @@ func (c *Config) Validate() error {
 	if c.Engine.ShutdownTimeout.D() <= 0 || c.Engine.ShutdownTimeout.D() > 140*time.Second {
 		return errors.New("engine.shutdown_timeout must be in (0, 140s]")
 	}
+	if _, err := time.Parse("15:04", c.Engine.CalendarRefreshAt); err != nil || len(c.Engine.CalendarRefreshAt) != 5 {
+		return errors.New("engine.calendar_refresh_at must be HH:MM")
+	}
 	if c.OCR.Mode != "off" && c.OCR.Mode != "unix" && c.OCR.Mode != "http" {
 		return errors.New("ocr.mode must be off, unix, or http")
 	}
@@ -325,6 +348,24 @@ func (c *Config) Validate() error {
 	}
 	if c.Audit.MaxBytes <= 0 || c.Audit.MaxBytes > 1<<20 {
 		return errors.New("audit.max_bytes out of range")
+	}
+	return nil
+}
+
+func validateMySQLDSN(dsn string) error {
+	mc, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return err
+	}
+	if !mc.ParseTime || mc.Loc != time.UTC || !mc.ClientFoundRows {
+		return errors.New("must include parseTime=true&loc=UTC&clientFoundRows=true")
+	}
+	if mc.MultiStatements {
+		return errors.New("multiStatements must be disabled")
+	}
+	switch strings.ToLower(mc.TLSConfig) {
+	case "skip-verify", "false", "preferred":
+		return errors.New("tls mode must verify certificates (true or custom); skip-verify/false/preferred are rejected")
 	}
 	return nil
 }

@@ -14,6 +14,9 @@ import (
 // Tests skip unless -short is set or the env var is present (local dev requires explicit opt-in).
 func OpenTestStore(t *testing.T) *store.Store {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("integration: -short")
+	}
 	dsn := os.Getenv("PACTUM_TEST_MYSQL_DSN")
 	if dsn == "" {
 		if os.Getenv("PACTUM_TEST_REQUIRE_DB") == "1" {
@@ -44,13 +47,34 @@ func TruncateAll(t *testing.T, st *store.Store) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	tables := []string{
-		"pctm_audit_logs", "pctm_events", "pctm_fills", "pctm_signals", "pctm_orders",
-		"pctm_contract_directions", "pctm_contracts", "pctm_account_secrets", "pctm_accounts",
-		"pctm_trading_calendar", "pctm_trading_calendar_meta", "pctm_callers",
+	rows, err := st.DB().QueryContext(ctx, `SHOW TABLES LIKE 'pctm\_%'`)
+	if err != nil {
+		t.Fatalf("list pctm tables: %v", err)
+	}
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			t.Fatalf("scan table: %v", err)
+		}
+		if name == "pctm_schema_migrations" {
+			continue
+		}
+		tables = append(tables, name)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("list pctm tables: %v", err)
+	}
+	if len(tables) == 0 {
+		t.Fatal("no pctm tables found; run migrations first")
 	}
 	for _, tbl := range tables {
-		if _, err := st.DB().ExecContext(ctx, "DELETE FROM "+tbl); err != nil && !strings.Contains(err.Error(), "doesn't exist") {
+		if !strings.HasPrefix(tbl, "pctm_") || strings.ContainsAny(tbl, "`; ") {
+			t.Fatalf("unexpected table name %q", tbl)
+		}
+		if _, err := st.DB().ExecContext(ctx, "DELETE FROM `"+tbl+"`"); err != nil {
 			t.Fatalf("truncate %s: %v", tbl, err)
 		}
 	}

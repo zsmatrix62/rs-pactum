@@ -23,6 +23,8 @@ db:
 keys:
   encryption_file: /tmp/m.keys
   fingerprint_file: /tmp/f.keys
+  encryption_default_key_id: enc_v1
+  fingerprint_default_key_id: fp_v1
   fuyao_api_key_file: /tmp/fuyao.key
 data_sources:
   tdx:

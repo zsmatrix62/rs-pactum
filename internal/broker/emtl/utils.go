@@ -8,7 +8,6 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math"
-	"math/big"
 	"strconv"
 	"strings"
 	"sync"
@@ -373,8 +372,7 @@ func (v *IntLike) UnmarshalJSON(data []byte) error {
 		}
 		n, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
-			v.Valid = false
-			return nil
+			return fmt.Errorf("invalid IntLike string %q", s)
 		}
 		v.Value = n
 		v.Valid = true
@@ -383,22 +381,11 @@ func (v *IntLike) UnmarshalJSON(data []byte) error {
 	if trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == 't' || trimmed[0] == 'f' {
 		return invalidJSONTypeError("expected number or numeric string")
 	}
-	if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
-		v.Value = n
-		v.Valid = true
-		return nil
+	n, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid IntLike number %q", trimmed)
 	}
-	r, ok := new(big.Rat).SetString(trimmed)
-	if !ok {
-		v.Valid = false
-		return nil
-	}
-	q := new(big.Int).Quo(r.Num(), r.Denom())
-	if !q.IsInt64() {
-		v.Valid = false
-		return nil
-	}
-	v.Value = q.Int64()
+	v.Value = n
 	v.Valid = true
 	return nil
 }

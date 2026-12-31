@@ -44,11 +44,37 @@ func (f FlexString) String() string {
 // fault tolerance callers may use Response[json.RawMessage] and decode rows
 // one at a time.
 type Response[T any] struct {
-	Status  *IntLike    `json:"Status"`
-	Message *FlexString `json:"Message"`
-	Errcode *IntLike    `json:"Errcode"`
-	Count   *IntLike    `json:"Count"`
-	Data    []T         `json:"Data"`
+	Status      *IntLike    `json:"Status"`
+	Message     *FlexString `json:"Message"`
+	Errcode     *IntLike    `json:"Errcode"`
+	Count       *IntLike    `json:"Count"`
+	Data        []T         `json:"Data"`
+	DataPresent bool        `json:"-"`
+}
+
+// UnmarshalJSON tracks whether the Data field was present and non-null so missing
+// responses cannot be mistaken for a legitimate empty list.
+func (r *Response[T]) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Status  *IntLike        `json:"Status"`
+		Message *FlexString     `json:"Message"`
+		Errcode *IntLike        `json:"Errcode"`
+		Count   *IntLike        `json:"Count"`
+		Data    json.RawMessage `json:"Data"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	r.Status, r.Message, r.Errcode, r.Count = raw.Status, raw.Message, raw.Errcode, raw.Count
+	r.Data = nil
+	r.DataPresent = false
+	if len(raw.Data) > 0 && strings.TrimSpace(string(raw.Data)) != "null" {
+		r.DataPresent = true
+		if err := json.Unmarshal(raw.Data, &r.Data); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // OrderRow is a strong-typed current/history order row.

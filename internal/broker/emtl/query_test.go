@@ -88,7 +88,7 @@ func TestOrdersTodayParsingStatusesAndRequest(t *testing.T) {
 }
 
 func TestOrdersFilteringDedupLimitAndComplete(t *testing.T) {
-	body := `{"Status":0,"Data":[{"Wtrq":"20261208","Wtbh":"1","Zqdm":"002398","Mmlb":"B","Wtsl":"100","Wtzt":"已报"},{"Wtrq":"20261208","Wtbh":"1","Zqdm":"002398","Mmlb":"B","Wtsl":"100","Wtzt":"已报"},{"Wtrq":"20261208","Wtbh":"2","Zqdm":"600519","Mmlb":"S","Wtsl":"200","Wtzt":"已成"},{"Wtrq":"20261208","Wtbh":"3","Zqdm":"002398","Mmlb":"B","Wtsl":"300","Wtzt":"奇怪"}]}`
+	body := `{"Status":0,"Data":[{"Wtrq":"20261208","Wtsj":"093000","Wtbh":"1","Zqdm":"002398","Mmlb":"B","Wtsl":"100","Wtzt":"已报"},{"Wtrq":"20261208","Wtsj":"093000","Wtbh":"1","Zqdm":"002398","Mmlb":"B","Wtsl":"100","Wtzt":"已报"},{"Wtrq":"20261208","Wtsj":"093000","Wtbh":"2","Zqdm":"600519","Mmlb":"S","Wtsl":"200","Wtzt":"已成"},{"Wtrq":"20261208","Wtsj":"093000","Wtbh":"3","Zqdm":"002398","Mmlb":"B","Wtsl":"300","Wtzt":"奇怪"}]}`
 	a, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, body)
 	}, "K1")
@@ -117,7 +117,7 @@ func TestOrdersFilteringDedupLimitAndComplete(t *testing.T) {
 	// Raw count >= 100 forces Complete=false even with Limit 1000.
 	var rows []string
 	for i := 0; i < 100; i++ {
-		rows = append(rows, fmt.Sprintf(`{"Wtrq":"20261208","Wtbh":"%d","Zqdm":"002398","Mmlb":"B","Wtsl":"1","Wtzt":"已报"}`, i))
+		rows = append(rows, fmt.Sprintf(`{"Wtrq":"20261208","Wtsj":"093000","Wtbh":"%d","Zqdm":"002398","Mmlb":"B","Wtsl":"1","Wtzt":"已报"}`, i))
 	}
 	body100 := `{"Status":0,"Data":[` + strings.Join(rows, ",") + `]}`
 	a2, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
@@ -174,7 +174,7 @@ func TestOrdersErrorsAndIncomplete(t *testing.T) {
 
 	t.Run("count-gt-len-incomplete", func(t *testing.T) {
 		a, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, `{"Status":0,"Count":3,"Data":[{"Wtrq":"20261208","Wtbh":"1","Wtsl":"1","Wtzt":"已报"}]}`)
+			writeJSON(w, `{"Status":0,"Count":3,"Data":[{"Wtrq":"20261208","Wtsj":"093000","Wtbh":"1","Zqdm":"002398","Mmlb":"B","Wtsl":"1","Wtzt":"已报"}]}`)
 		}, "K1")
 		list, err := a.Orders(context.Background(), broker.OrderQuery{})
 		requireNoError(t, err)
@@ -185,7 +185,7 @@ func TestOrdersErrorsAndIncomplete(t *testing.T) {
 
 	t.Run("skipped-row-incomplete", func(t *testing.T) {
 		a, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, `{"Status":0,"Data":[{"Wtrq":"20261208","Wtsl":"1","Wtzt":"已报"},{"Wtrq":"20261208","Wtbh":"2","Wtsl":"1","Wtzt":"已报"}]}`)
+			writeJSON(w, `{"Status":0,"Data":[{"Wtrq":"20261208","Wtsl":"1","Wtzt":"已报"},{"Wtrq":"20261208","Wtsj":"093000","Wtbh":"2","Zqdm":"002398","Mmlb":"B","Wtsl":"1","Wtzt":"已报"}]}`)
 		}, "K1")
 		list, err := a.Orders(context.Background(), broker.OrderQuery{})
 		requireNoError(t, err)
@@ -196,13 +196,13 @@ func TestOrdersErrorsAndIncomplete(t *testing.T) {
 }
 
 func TestTradesParsingFallbackTimeAndDedup(t *testing.T) {
-	body := `{"Status":0,"Count":6,"Data":[{"Cjrq":"20261208","Cjsj":"094244","Cjbh":"T1","Wtbh":"264445","Zqdm":"002398","Market":"SA","Cjjg":"3.725","Cjsl":"100","Wtjg":"3.720"},{"Cjrq":"20261208","Cjsj2":"094250","Cjbh":"T2","Wtbh":"264445","Wtrq":"20261207","Zqdm":"002398","Cjjg":"","Wtjg":"3.710","Cjsl":"200"},{"Cjrq":"20261208","Cjsj":"094300","Cjbh":"T3","Wtbh":"111111","Cjjg":"9.990","Cjsl":"100"},{"Cjrq":"20261208","Cjsj":"094300","Cjbh":"T1","Wtbh":"264445","Cjjg":"3.725","Cjsl":"100"},{"Cjrq":"20261208","Cjsj":"094300","Wtbh":"222","Cjjg":"1.00","Cjsl":"1"},{"Cjrq":"20261208","Cjsj":"094300","Cjbh":"T4","Cjjg":"1.00","Cjsl":"1"}]}`
+	body := `{"Status":0,"Count":6,"Data":[{"Wtrq":"20261208","Cjrq":"20261208","Cjsj":"094244","Cjbh":"T1","Wtbh":"264445","Zqdm":"002398","Market":"SA","Cjjg":"3.725","Cjsl":"100","Wtjg":"3.720"},{"Cjrq":"20261208","Cjsj2":"094250","Cjbh":"T2","Wtbh":"264445","Wtrq":"20261207","Zqdm":"002398","Cjjg":"","Wtjg":"3.710","Cjsl":"200"},{"Cjrq":"20261208","Cjsj":"094300","Cjbh":"T3","Wtbh":"111111","Cjjg":"9.990","Cjsl":"100"},{"Wtrq":"20261208","Cjrq":"20261208","Cjsj":"094300","Cjbh":"T1","Wtbh":"264445","Zqdm":"002398","Market":"SA","Cjjg":"3.725","Cjsl":"100"},{"Cjrq":"20261208","Cjsj":"094300","Wtbh":"222","Cjjg":"1.00","Cjsl":"1"},{"Cjrq":"20261208","Cjsj":"094300","Cjbh":"T4","Cjjg":"1.00","Cjsl":"1"}]}`
 	a, _, log := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, body)
 	}, "K1")
 	list, err := a.Trades(context.Background(), broker.TradeQuery{})
 	requireNoError(t, err)
-	if len(list.Items) != 3 {
+	if len(list.Items) != 2 {
 		t.Fatalf("items = %+v", list.Items)
 	}
 	// Skipped two invalid rows => Complete=false.
@@ -222,14 +222,10 @@ func TestTradesParsingFallbackTimeAndDedup(t *testing.T) {
 		f2.TradedAt.Second() != 50 {
 		t.Fatalf("fill2 = %+v", f2)
 	}
-	f3 := list.Items[2]
-	if f3.Ref.ID != "20261208_111111" || f3.PriceCents != 999 || f3.Ref.Symbol != "" {
-		t.Fatalf("fill3 = %+v", f3)
-	}
 }
 
 func TestTradesFilterLimitAndMissingCjbh(t *testing.T) {
-	body := `{"Status":0,"Data":[{"Cjrq":"20261208","Cjsj":"094244","Cjbh":"T1","Wtbh":"1","Zqdm":"002398","Cjjg":"3.72","Cjsl":"100"},{"Cjrq":"20261208","Cjsj":"094245","Cjbh":"T2","Wtbh":"2","Zqdm":"600519","Cjjg":"10.00","Cjsl":"200"},{"Cjrq":"20261208","Cjsj":"094246","Wtbh":"3","Cjjg":"10.00","Cjsl":"300"}]}`
+	body := `{"Status":0,"Data":[{"Wtrq":"20261208","Cjrq":"20261208","Cjsj":"094244","Cjbh":"T1","Wtbh":"1","Zqdm":"002398","Cjjg":"3.72","Cjsl":"100"},{"Wtrq":"20261208","Cjrq":"20261208","Cjsj":"094245","Cjbh":"T2","Wtbh":"2","Zqdm":"600519","Cjjg":"10.00","Cjsl":"200"},{"Cjrq":"20261208","Cjsj":"094246","Wtbh":"3","Cjjg":"10.00","Cjsl":"300"}]}`
 	a, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, body)
 	}, "K1")
@@ -253,8 +249,8 @@ func TestTradesFailedRowOnlyCompleteFalse(t *testing.T) {
 	}, "K1")
 	list, err := a.Trades(context.Background(), broker.TradeQuery{})
 	requireNoError(t, err)
-	if !list.Complete || len(list.Items) != 1 {
-		t.Fatalf("complete empty timestamp row: %+v", list)
+	if list.Complete || len(list.Items) != 0 {
+		t.Fatalf("missing symbol/order-date row must be skipped: %+v", list)
 	}
 }
 
@@ -418,7 +414,7 @@ func TestHistoryTradesAndTradeQueryValidation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.add(recordRequest(r))
 		if r.URL.Path == "/Search/GetHisDealData" {
-			writeJSON(w, `{"Status":0,"Data":[{"Cjrq":"20261208","Cjsj":"094244","Cjbh":"T1","Wtbh":"1","Zqdm":"002398","Cjjg":"3.72","Cjsl":"100"}]}`)
+			writeJSON(w, `{"Status":0,"Data":[{"Wtrq":"20261208","Cjrq":"20261208","Cjsj":"094244","Cjbh":"T1","Wtbh":"1","Zqdm":"002398","Cjjg":"3.72","Cjsl":"100"}]}`)
 			return
 		}
 		http.NotFound(w, r)
@@ -446,7 +442,7 @@ func TestHistoryTradesAndTradeQueryValidation(t *testing.T) {
 
 func TestQueryUnmarshalRowsSkipsBadJSONType(t *testing.T) {
 	a, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, `{"Status":0,"Data":[{"Wtrq":"20261208","Wtbh":{"bad":1},"Wtsl":"1","Wtzt":"已报"},{"Wtrq":"20261208","Wtbh":"2","Wtsl":"1","Wtzt":"已报"}]}`)
+		writeJSON(w, `{"Status":0,"Data":[{"Wtrq":"20261208","Wtbh":{"bad":1},"Mmlb":"B","Wtsl":"1","Wtzt":"已报"},{"Wtrq":"20261208","Wtsj":"093000","Wtbh":"2","Zqdm":"002398","Mmlb":"B","Wtsl":"1","Wtzt":"已报"}]}`)
 	}, "K1")
 	list, err := a.Orders(context.Background(), broker.OrderQuery{})
 	requireNoError(t, err)

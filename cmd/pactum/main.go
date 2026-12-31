@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -123,7 +124,7 @@ func runConfigCheck(args []string) {
 		}
 	}
 	if cfg.HTTP.TLS.Enabled {
-		if _, err := tls.LoadX509KeyPair(cfg.HTTP.TLS.CertFile, cfg.HTTP.TLS.KeyFile); err != nil {
+		if err := config.ValidateTLSFiles(cfg.HTTP.TLS); err != nil {
 			fmt.Fprintln(os.Stderr, "config check failed: tls:", err)
 			os.Exit(1)
 		}
@@ -309,6 +310,12 @@ func runServe(args []string) {
 		os.Exit(78)
 	}
 	logger := setupLogger(cfg)
+	if cfg.HTTP.TLS.Enabled {
+		if err := config.ValidateTLSFiles(cfg.HTTP.TLS); err != nil {
+			logger.Error("tls validation failed", "error", err)
+			os.Exit(78)
+		}
+	}
 	enc, fp, err := loadKeyrings(cfg)
 	if err != nil {
 		logger.Error("load keyrings failed", "error", err)
@@ -319,14 +326,19 @@ func runServe(args []string) {
 		logger.Error("load fuyao key failed", "error", err)
 		os.Exit(78)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	st, err := store.Open(ctx, cfg.DB.DSN)
+	ctx := context.Background()
+	st, err := store.OpenWithOptions(ctx, cfg.DB.DSN, store.Options{
+		MaxOpen: cfg.DB.Pool.MaxOpen, MaxIdle: cfg.DB.Pool.MaxIdle,
+		ConnMaxLifetime: cfg.DB.Pool.ConnMaxLifetime.D(), ConnMaxIdleTime: cfg.DB.Pool.ConnMaxIdleTime.D(),
+		MaxAuditBytes: cfg.Audit.MaxBytes,
+		TxTimeout:     cfg.DB.TxTimeout.D(),
+	})
 	if err != nil {
 		logger.Error("open database failed", "error", err)
 		os.Exit(1)
 	}
-	defer st.Close()
 	serverUUID, err := st.AssertSession(ctx)
 	if err != nil {
 		logger.Error("database session check failed", "error", err)
@@ -353,9 +365,14 @@ func runServe(args []string) {
 		os.Exit(1)
 	}
 	lockName := instanceLockName("pactum_serve:", serverUUID, lockDBName)
-	// Check migration lock absent.
-	var migLockName string
-	migLockName = instanceLockName("pactum_migrate:", serverUUID, lockDBName)
+	var got string
+	if err := lockConn.QueryRowContext(ctx, "SELECT CAST(GET_LOCK(?, 0) AS CHAR)", lockName).Scan(&got); err != nil || got != "1" {
+		logger.Error("serve lock held by another instance", "error", err)
+		os.Exit(75)
+	}
+	defer func() { _ = lockConn.Close() }()
+	// Check migration lock absent after acquiring the serve lock.
+	migLockName := instanceLockName("pactum_migrate:", serverUUID, lockDBName)
 	var used string
 	if err := lockConn.QueryRowContext(ctx, "SELECT IFNULL(CAST(IS_USED_LOCK(?) AS CHAR), '')", migLockName).Scan(&used); err != nil {
 		logger.Error("check migration lock failed", "error", err)
@@ -365,12 +382,6 @@ func runServe(args []string) {
 		logger.Error("migration is running; refusing to start")
 		os.Exit(75)
 	}
-	var got string
-	if err := lockConn.QueryRowContext(ctx, "SELECT CAST(GET_LOCK(?, 0) AS CHAR)", lockName).Scan(&got); err != nil || got != "1" {
-		logger.Error("serve lock held by another instance", "error", err)
-		os.Exit(75)
-	}
-	defer func() { _ = lockConn.Close() }()
 	if err := st.ValidateSchema(ctx); err != nil {
 		logger.Error("schema validation failed", "error", err)
 		os.Exit(78)
@@ -387,12 +398,14 @@ func runServe(args []string) {
 	limits := account.Limits{LoginFailThreshold: cfg.Engine.LoginFailThreshold, LoginHardLimit: cfg.Engine.LoginHardLimit, CooldownBase: cfg.Engine.LoginCooldownBase.D(), CooldownMax: cfg.Engine.LoginCooldownMax.D()}
 	acctSvc := account.NewService(st, enc, fp, clk, factory, limits)
 	eng := engine.New(st, acctSvc, tdxClient, fuyaoClient, clk, cfg.Engine, logger)
-	if err := eng.Start(ctx); err != nil {
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+	if err := eng.Start(rootCtx); err != nil {
 		logger.Error("engine start failed", "error", err)
-		os.Exit(1)
+		os.Exit(78)
 	}
 	apiSrv := api.NewServer(*cfg, eng, acctSvc, st, clk, logger)
-	apiSrv.StartHealth(ctx)
+	apiSrv.StartHealth(rootCtx)
 	httpSrv := &http.Server{
 		Addr:              cfg.HTTP.Listen,
 		Handler:           apiSrv.Handler(),
@@ -401,6 +414,16 @@ func runServe(args []string) {
 		WriteTimeout:      cfg.HTTP.Limits.WriteTimeout.D(),
 		IdleTimeout:       cfg.HTTP.Limits.IdleTimeout.D(),
 		MaxHeaderBytes:    cfg.HTTP.Limits.HeaderBytes,
+	}
+	if cfg.HTTP.TLS.Enabled {
+		tlsCfg, terr := buildTLSConfig(cfg.HTTP.TLS)
+		if terr != nil {
+			logger.Error("build tls config failed", "error", terr)
+			eng.Stop()
+			_ = st.Close()
+			os.Exit(78)
+		}
+		httpSrv.TLSConfig = tlsCfg
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -415,15 +438,23 @@ func runServe(args []string) {
 	// Verify the MySQL lock connection every 2s; loss of lock means we must stop serving.
 	lockLost := make(chan error, 1)
 	go func() {
+		defer func() {
+			if v := recover(); v != nil {
+				lockLost <- fmt.Errorf("lock heartbeat panic: %T", v)
+			}
+		}()
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-rootCtx.Done():
 				return
 			case <-ticker.C:
 				var held int
-				if err := lockConn.QueryRowContext(context.Background(), "SELECT IFNULL(IS_USED_LOCK(?) = CONNECTION_ID(), 0)", lockName).Scan(&held); err != nil || held != 1 {
+				qctx, qcancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+				err := lockConn.QueryRowContext(qctx, "SELECT IFNULL(IS_USED_LOCK(?) = CONNECTION_ID(), 0)", lockName).Scan(&held)
+				qcancel()
+				if err != nil || held != 1 {
 					if err == nil {
 						err = errors.New("serve lock connection lost")
 					}
@@ -438,26 +469,68 @@ func runServe(args []string) {
 	}()
 	logger.Info("pactum listening", "addr", cfg.HTTP.Listen, "tls", cfg.HTTP.TLS.Enabled)
 	exitCode := 0
+	abrupt := false
 	select {
-	case <-ctx.Done():
+	case <-sigCtx.Done():
 		logger.Info("shutdown signal received")
 	case err := <-lockLost:
-		logger.Error("serve lock lost; stopping", "error", err)
+		logger.Error("serve lock lost; stopping immediately", "error", err)
 		exitCode = 1
+		abrupt = true
 	case serveErr := <-errCh:
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			logger.Error("http server failed", "error", serveErr)
 			exitCode = 1
+			abrupt = true
 		}
 	}
 	eng.SetReady(false)
+	if abrupt {
+		// Cancel workers and stop accepting requests immediately; never drain while
+		// another instance may already hold the lock.
+		rootCancel()
+		_ = httpSrv.Close()
+		eng.Stop()
+		_ = st.Close()
+		logger.Info("pactum stopped", "exit_code", exitCode)
+		os.Exit(exitCode)
+	}
 	shutCtx, cancel := context.WithTimeout(context.Background(), cfg.Engine.ShutdownTimeout.D())
 	defer cancel()
-	_ = httpSrv.Shutdown(shutCtx)
+	if err := httpSrv.Shutdown(shutCtx); err != nil {
+		logger.Warn("http shutdown incomplete; closing connections", "error", err)
+		_ = httpSrv.Close()
+	}
+	rootCancel()
 	eng.Stop()
 	_ = st.Close()
 	logger.Info("pactum stopped", "exit_code", exitCode)
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
+}
+
+func buildTLSConfig(c config.TLSConfig) (*tls.Config, error) {
+	minVersion := uint16(tls.VersionTLS12)
+	if c.MinVersion == "1.3" {
+		minVersion = tls.VersionTLS13
+	}
+	cert, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &tls.Config{MinVersion: minVersion, Certificates: []tls.Certificate{cert}}
+	if c.ClientCAFile != "" {
+		pem, err := os.ReadFile(c.ClientCAFile)
+		if err != nil {
+			return nil, err
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("client_ca_file: no valid certificates")
+		}
+		cfg.ClientCAs = pool
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	return cfg, nil
 }

@@ -267,3 +267,71 @@ func TestSubmitSessionExpiredReloginAndResendOnce(t *testing.T) {
 		t.Fatalf("expected exactly one resend after SessionExpired, got %d submit calls", len(e.bf.CallsOf(brokerfake.MethodSubmit)))
 	}
 }
+
+func TestPendingSubmitRecoveryBindsWithoutResubmit(t *testing.T) {
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, market.BeijingLocation())
+	e := newEnv(t, now)
+	ctx := context.Background()
+	spec := contract.Spec{
+		ClientContractID: "ct-pending-recover", Type: contract.ContractBuy, TypeVersion: 1, AccountKey: e.acc,
+		Symbol: "600519.SH", Quantity: contract.Quantity{Unit: contract.QuantityShares, Value: 100},
+		Price:      contract.Price{Mode: contract.PriceLimit, LimitPriceCents: 165000},
+		Params:     contract.Params{},
+		ValidUntil: now.Add(5 * time.Hour).UTC(),
+	}
+	created, err := e.eng.CreateContract(ctx, e.caller, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.bf.EnqueueSnapshot(brokerfake.SnapshotResp{Snap: broker.AccountSnapshot{CashCents: 100_000_000}})
+	e.bf.EnqueueOrders(brokerfake.OrdersResp{List: broker.OrderList{Complete: true}})
+	e.bf.EnqueueSubmit(brokerfake.SubmitResp{Result: broker.SubmitResult{Outcome: broker.SubmitAccepted, Ref: broker.OrderRef{ID: "20261231_recover_1", ShortID: "recover_1", Date: "20261231"}}})
+	sig := contract.SignalInput{SignalID: "s-pending", ContractID: created.Contract.ContractID, Kind: contract.SignalBuy, OccurredAt: now}
+	if r, err := e.eng.SendSignal(ctx, e.caller, created.Contract.ContractID, sig); err != nil || r.Result != contract.SignalAccepted {
+		t.Fatalf("signal: %+v %v", r, err)
+	}
+	orders, err := e.st.ListOrders(ctx, e.caller, created.Contract.ContractID)
+	if err != nil || len(orders) != 1 {
+		t.Fatalf("orders: %+v %v", orders, err)
+	}
+	// Simulate a crash after StartSubmit persisted but before the broker result was committed.
+	started := now.Add(-2 * time.Second).UTC()
+	if _, err := e.st.DB().ExecContext(ctx, `UPDATE pctm_orders SET status='pending_submit', broker_order_id=NULL, broker_order_no=NULL, broker_order_date=NULL, submit_started_at=?, submit_ended_at=NULL, submitted_at=NULL, reject_reason=NULL WHERE order_id=?`, started, orders[0].OrderID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.DB().ExecContext(ctx, `UPDATE pctm_contracts SET status='active', ended_at=NULL WHERE contract_id=?`, created.Contract.ContractID); err != nil {
+		t.Fatal(err)
+	}
+	price := broker.PriceCents(165000)
+	e.bf.EnqueueOrders(brokerfake.OrdersResp{List: broker.OrderList{Complete: true, Items: []broker.RemoteOrder{{
+		Ref:    broker.OrderRef{ID: "20261231_recover_1", ShortID: "recover_1", Date: "20261231", Symbol: "600519.SH"},
+		Symbol: "600519.SH", Side: broker.SideBuy, Qty: 100, LimitPriceCents: &price,
+		Status: broker.StatusSubmitted, RawStatus: "reported", OrderTime: now,
+	}}}})
+	submitsBefore := len(e.bf.CallsOf(brokerfake.MethodSubmit))
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := e.eng.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+	defer e.eng.Stop()
+	deadline := time.Now().Add(3 * time.Second)
+	var recovered []store.OrderRow
+	for time.Now().Before(deadline) {
+		recovered, _ = e.st.ListOrders(ctx, e.caller, created.Contract.ContractID)
+		if len(recovered) == 1 && recovered[0].Status == contract.OrderSubmitted && recovered[0].BrokerOrderID != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(recovered) != 1 || recovered[0].Status != contract.OrderSubmitted || recovered[0].BrokerOrderID == nil || *recovered[0].BrokerOrderID != "20261231_recover_1" {
+		t.Fatalf("recovered order: %+v", recovered)
+	}
+	if got := len(e.bf.CallsOf(brokerfake.MethodSubmit)); got != submitsBefore {
+		t.Fatalf("recovery must not resubmit: submits %d -> %d", submitsBefore, got)
+	}
+	gotContract, err := e.st.GetContract(ctx, e.caller, created.Contract.ContractID)
+	if err != nil || gotContract.Status != contract.ContractCompleted {
+		t.Fatalf("single-shot contract should complete after pending_submit resolution: %+v err=%v", gotContract, err)
+	}
+}

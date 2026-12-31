@@ -55,7 +55,7 @@ func (s *Store) UpsertAccountSecret(ctx context.Context, up AccountUpsert) (Acco
 		result  AccountRow
 		created bool
 	)
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		// Lock alias owner first (consistent order: pctm_accounts rows).
 		var aliasKey string
 		err := tx.QueryRowContext(ctx, `SELECT account_key FROM pctm_accounts WHERE caller_id=? AND client_account_id=? FOR UPDATE`, up.CallerID, up.ClientAccountID).Scan(&aliasKey)
@@ -82,7 +82,7 @@ func (s *Store) UpsertAccountSecret(ctx context.Context, up AccountUpsert) (Acco
 			if len(payload) == 0 {
 				payload = []byte(`{}`)
 			}
-			if err := appendAuditTx(ctx, tx, AuditInput{CallerID: &up.CallerID, AccountKey: &existing.AccountKey, Kind: contract.AuditAccountCreated, Payload: payload, At: up.Now}); err != nil {
+			if err := s.appendAuditTx(ctx, tx, AuditInput{CallerID: &up.CallerID, AccountKey: &existing.AccountKey, Kind: contract.AuditAccountCreated, Payload: payload, At: up.Now}); err != nil {
 				return err
 			}
 			result = existing
@@ -113,7 +113,7 @@ func (s *Store) UpsertAccountSecret(ctx context.Context, up AccountUpsert) (Acco
 		if len(payload) == 0 {
 			payload = []byte(`{}`)
 		}
-		if err := appendAuditTx(ctx, tx, AuditInput{CallerID: &up.CallerID, AccountKey: &up.AccountKey, Kind: contract.AuditAccountCreated, Payload: payload, At: up.Now}); err != nil {
+		if err := s.appendAuditTx(ctx, tx, AuditInput{CallerID: &up.CallerID, AccountKey: &up.AccountKey, Kind: contract.AuditAccountCreated, Payload: payload, At: up.Now}); err != nil {
 			return err
 		}
 		result = AccountRow{
@@ -206,7 +206,7 @@ func (s *Store) RecordLoginFailure(ctx context.Context, key contract.AccountKey,
 	}
 	var locked bool
 	var total uint64
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var current uint64
 		var lockedAt sql.NullTime
 		err := tx.QueryRowContext(ctx, `SELECT login_failed_attempts, login_locked_at FROM pctm_accounts WHERE account_key=? FOR UPDATE`, key).Scan(&current, &lockedAt)
@@ -238,13 +238,13 @@ func (s *Store) RecordLoginFailure(ctx context.Context, key contract.AccountKey,
 			Total    uint64 `json:"total_attempts"`
 			Locked   bool   `json:"locked"`
 		}{Attempts: attempts, Total: total, Locked: locked})
-		return appendAuditTx(ctx, tx, AuditInput{AccountKey: &key, Kind: contract.AuditLoginFailed, Payload: payload, At: now})
+		return s.appendAuditTx(ctx, tx, AuditInput{AccountKey: &key, Kind: contract.AuditLoginFailed, Payload: payload, At: now})
 	})
 	return locked, total, err
 }
 
 func (s *Store) ResetLoginFailure(ctx context.Context, key contract.AccountKey, now time.Time) error {
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE pctm_accounts SET login_failed_attempts=0, login_locked_at=NULL, updated_at=? WHERE account_key=?`, now.UTC(), key)
 		return err
 	})
@@ -252,7 +252,7 @@ func (s *Store) ResetLoginFailure(ctx context.Context, key contract.AccountKey, 
 
 func (s *Store) ReencryptSecret(ctx context.Context, key contract.AccountKey, oldCipher, newCipher []byte, oldKeyID, newKeyID string, now time.Time) (bool, error) {
 	var changed bool
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE pctm_account_secrets SET ciphertext=?, key_id=?, updated_at=? WHERE account_key=? AND ciphertext=? AND key_id=?`,
 			newCipher, newKeyID, now.UTC(), key, oldCipher, oldKeyID)
 		if err != nil {
@@ -265,7 +265,7 @@ func (s *Store) ReencryptSecret(ctx context.Context, key contract.AccountKey, ol
 				FromKeyID string `json:"from_key_id"`
 				ToKeyID   string `json:"to_key_id"`
 			}{FromKeyID: oldKeyID, ToKeyID: newKeyID})
-			if err := appendAuditTx(ctx, tx, AuditInput{AccountKey: &key, Kind: contract.AuditSecretReencrypted, Payload: payload, At: now}); err != nil {
+			if err := s.appendAuditTx(ctx, tx, AuditInput{AccountKey: &key, Kind: contract.AuditSecretReencrypted, Payload: payload, At: now}); err != nil {
 				return err
 			}
 		}

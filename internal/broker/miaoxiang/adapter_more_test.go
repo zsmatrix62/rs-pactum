@@ -221,7 +221,7 @@ func TestOrderStatusMappingAndRows(t *testing.T) {
 			{"priceDec 0", orderJSON("o1", "600000", 1, 1, 0, 1234, 100, 1, 1234, ts), pricePtr(123400), true},
 			{"priceDec 1", orderJSON("o1", "600000", 1, 1, 1, 1234, 100, 1, 1234, ts), pricePtr(12340), true},
 			{"priceDec 2", orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 1, 1234, ts), pricePtr(1234), true},
-			{"priceDec 3 exact", orderJSON("o1", "600000", 1, 1, 3, 1234, 100, 1, 12340, ts), pricePtr(1234), true},
+			{"priceDec 3 exact", orderJSON("o1", "600000", 1, 1, 3, 12340, 100, 1, 12340, ts), pricePtr(1234), true},
 			{"priceDec 3 subcent", orderJSON("o1", "600000", 1, 1, 3, 1234, 100, 1, 12345, ts), nil, false},
 			{"tradeAmount ignored", strings.Replace(base, `"id":"o1",`, `"id":"o1","tradeAmount":{"any":123},`, 1), nil, true},
 		}

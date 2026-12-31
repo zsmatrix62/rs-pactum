@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -83,6 +84,12 @@ func NewServer(cfg config.Config, eng *engine.Engine, acct *account.Service, st 
 // StartHealth monitors database health in the background for /readyz (cached; no per-request ping).
 func (s *Server) StartHealth(ctx context.Context) {
 	go func() {
+		defer func() {
+			if v := recover(); v != nil {
+				s.log.Error("health monitor panic recovered", "panic_type", fmt.Sprintf("%T", v))
+				s.dbOK.Store(false)
+			}
+		}()
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -336,7 +343,10 @@ func (s *Server) authenticate(r *http.Request) (contract.CallerID, error) {
 	hash := sha256.Sum256([]byte(parts[1]))
 	caller, err := s.st.CallerByAPIKeyHash(r.Context(), hash)
 	if err != nil {
-		return "", newAPIError(http.StatusUnauthorized, "UNAUTHENTICATED", "unauthenticated")
+		if errors.Is(err, store.ErrNotFound) {
+			return "", newAPIError(http.StatusUnauthorized, "UNAUTHENTICATED", "unauthenticated")
+		}
+		return "", &APIError{Status: http.StatusInternalServerError, Code: "INTERNAL_ERROR", Message: "internal error", Internal: err}
 	}
 	if subtle.ConstantTimeCompare(caller.APIKeyHash[:], hash[:]) != 1 {
 		return "", newAPIError(http.StatusUnauthorized, "UNAUTHENTICATED", "unauthenticated")

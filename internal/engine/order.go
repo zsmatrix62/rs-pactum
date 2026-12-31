@@ -34,21 +34,30 @@ func (e *Engine) PollOrdersOnce(ctx context.Context) {
 	for k, orders := range groups {
 		orders := orders
 		_ = e.acct.WithBroker(ctx, k.account, func(b broker.Broker) error {
-			list, err := b.Orders(ctx, broker.OrderQuery{Symbol: broker.Symbol(k.symbol), OpenOnly: true})
+			list, err := b.Orders(ctx, broker.OrderQuery{Symbol: broker.Symbol(k.symbol)})
 			if err != nil || !list.Complete {
 				return nil
 			}
+			freshOrders := make([]store.OrderRow, 0, len(orders))
 			for _, o := range orders {
-				ro := findRemoteByOrder(list.Items, o)
+				fresh, ferr := e.st.GetOrder(ctx, o.OrderID)
+				if ferr != nil {
+					continue
+				}
+				if fresh.Status != contract.OrderSubmitted && fresh.Status != contract.OrderPartiallyFilled {
+					continue
+				}
+				freshOrders = append(freshOrders, fresh)
+				ro := findRemoteByOrder(list.Items, fresh)
 				if ro != nil {
-					if err := e.applyPolledOrderLocked(ctx, b, o, ro, now); err != nil {
-						e.log.Warn("apply polled order failed", "error", err, "order_id", o.OrderID)
+					if err := e.applyPolledOrderLocked(ctx, b, fresh, ro, now); err != nil {
+						e.log.Warn("apply polled order failed", "error", err, "order_id", fresh.OrderID)
 					}
 				}
 			}
 			// Timeout cancels after polling (only in continuous session).
 			if market.IsTradingSession(now) {
-				for _, o := range orders {
+				for _, o := range freshOrders {
 					if err := e.maybeTimeoutCancelLocked(ctx, b, o, now, today); err != nil {
 						e.log.Warn("cancel_after_seconds failed", "error", err, "order_id", o.OrderID)
 					}
@@ -83,7 +92,15 @@ func (e *Engine) applyPolledOrderLocked(ctx context.Context, b broker.Broker, o 
 	if status == contract.OrderFilled && filled == 0 {
 		filled = o.Qty
 	}
-	changed := status != o.Status || filled != o.FilledQty
+	brokerID := ptrString(ro.Ref.ID)
+	brokerNo := ptrString(ro.Ref.ShortID)
+	brokerDate := ptrString(normalizeDate(ro.Ref.Date))
+	raw := ptrString(ro.RawStatus)
+	reject := ptrString(ro.RejectReason)
+	changed := status != o.Status || filled != o.FilledQty ||
+		!samePtr(o.BrokerOrderID, brokerID) || !samePtr(o.BrokerOrderNo, brokerNo) ||
+		!samePtr(o.BrokerOrderDate, brokerDate) || !samePtr(o.BrokerRawStatus, raw) ||
+		!samePtr(o.RejectReason, reject)
 	if !changed {
 		return nil
 	}
@@ -95,7 +112,15 @@ func (e *Engine) applyPolledOrderLocked(ctx context.Context, b broker.Broker, o 
 	var fills []store.FillInput
 	if b.Capabilities().OrderReportsComplete && ro.Ref.ID != "" && (status == contract.OrderPartiallyFilled || status == contract.OrderFilled || filled > o.FilledQty) {
 		ref := ro.Ref
-		tl, terr := b.Trades(ctx, broker.TradeQuery{Ref: &ref, Symbol: broker.Symbol(o.Symbol)})
+		tq := broker.TradeQuery{Ref: &ref, Symbol: broker.Symbol(o.Symbol)}
+		today := market.BeijingDate(now)
+		if o.TradeDate != "" && o.TradeDate != today {
+			if from, perr := market.ParseBeijingDate(o.TradeDate); perr == nil {
+				to := from
+				tq.From, tq.To = &from, &to
+			}
+		}
+		tl, terr := b.Trades(ctx, tq)
 		if terr == nil && tl.Complete {
 			for _, f := range tl.Items {
 				if f.TradeID == "" {
@@ -104,27 +129,6 @@ func (e *Engine) applyPolledOrderLocked(ctx context.Context, b broker.Broker, o 
 				fills = append(fills, store.FillInput{OrderID: o.OrderID, BrokerOrderID: ro.Ref.ID, TradeID: f.TradeID, Qty: contract.Shares(f.Qty), PriceCents: contract.PriceCents(f.PriceCents), TradedAt: f.TradedAt})
 			}
 		}
-	}
-	var brokerID, brokerNo, brokerDate, raw, reject *string
-	if ro.Ref.ID != "" {
-		v := ro.Ref.ID
-		brokerID = &v
-	}
-	if ro.Ref.ShortID != "" {
-		v := ro.Ref.ShortID
-		brokerNo = &v
-	}
-	if ro.Ref.Date != "" {
-		v := normalizeDate(ro.Ref.Date)
-		brokerDate = &v
-	}
-	if ro.RawStatus != "" {
-		v := ro.RawStatus
-		raw = &v
-	}
-	if ro.RejectReason != "" {
-		v := ro.RejectReason
-		reject = &v
 	}
 	var submittedAt *time.Time
 	if !ro.OrderTime.IsZero() && o.SubmittedAt == nil {
@@ -144,6 +148,11 @@ func (e *Engine) applyPolledOrderLocked(ctx context.Context, b broker.Broker, o 
 }
 
 func (e *Engine) maybeTimeoutCancelLocked(ctx context.Context, b broker.Broker, o store.OrderRow, now time.Time, today string) error {
+	fresh, ferr := e.st.GetOrder(ctx, o.OrderID)
+	if ferr != nil {
+		return ferr
+	}
+	o = fresh
 	if o.Status != contract.OrderSubmitted && o.Status != contract.OrderPartiallyFilled {
 		return nil
 	}
@@ -196,8 +205,8 @@ func (e *Engine) maybeTimeoutCancelLocked(ctx context.Context, b broker.Broker, 
 			RejectReason string `json:"reject_reason,omitempty"`
 		}{OrderID: string(o.OrderID), Outcome: string(res.Outcome), RejectReason: res.RejectReason})
 	}
-	_ = e.st.ApplyOrderUpdate(ctx, store.OrderUpdateInput{OrderID: o.OrderID, Now: now, NewStatus: o.Status, FilledQty: &o.FilledQty, EventType: "", AuditPayload: payload, PreserveContractStatus: true})
-	return nil
+	oid := o.OrderID
+	return e.st.AppendAudit(ctx, store.AuditInput{OrderID: &oid, Kind: contract.AuditOrderCancelResult, Payload: payload, At: now})
 }
 
 func brokerErrKind(err error) broker.ErrorKind {
@@ -222,19 +231,34 @@ func (e *Engine) PollUnknownOnce(ctx context.Context) {
 		}
 		o := o
 		_ = e.acct.WithBroker(ctx, o.AccountKey, func(b broker.Broker) error {
-			ref, ok := orderRef(o)
+			fresh, ferr := e.st.GetOrder(ctx, o.OrderID)
+			if ferr != nil {
+				return nil
+			}
+			if fresh.Status != contract.OrderUnknown || fresh.BrokerOrderID == nil || *fresh.BrokerOrderID == "" {
+				return nil
+			}
+			ref, ok := orderRef(fresh)
 			if !ok {
 				return nil
 			}
-			res, err := b.Orders(ctx, broker.OrderQuery{Ref: &ref})
+			q := broker.OrderQuery{Ref: &ref}
+			today := market.BeijingDate(now)
+			if fresh.TradeDate != "" && fresh.TradeDate != today {
+				if from, perr := market.ParseBeijingDate(fresh.TradeDate); perr == nil {
+					to := from
+					q.From, q.To = &from, &to
+				}
+			}
+			res, err := b.Orders(ctx, q)
 			if err != nil || !res.Complete {
 				return nil
 			}
-			ro := findRemoteByOrder(res.Items, o)
+			ro := findRemoteByOrder(res.Items, fresh)
 			if ro == nil || ro.Status == broker.StatusUnknown {
 				return nil
 			}
-			_ = e.applyPolledOrderLocked(ctx, b, o, ro, now)
+			_ = e.applyPolledOrderLocked(ctx, b, fresh, ro, now)
 			return nil
 		})
 	}
@@ -262,10 +286,20 @@ func (e *Engine) ClosingReconcileOnce(ctx context.Context) {
 		}
 		o := o
 		_ = e.acct.WithBroker(ctx, o.AccountKey, func(b broker.Broker) error {
-			ref, hasRef := orderRef(o)
-			q := broker.OrderQuery{Symbol: broker.Symbol(o.Symbol)}
-			if o.TradeDate != today {
-				from, err1 := market.ParseBeijingDate(o.TradeDate)
+			fresh, ferr := e.st.GetOrder(ctx, o.OrderID)
+			if ferr != nil {
+				return nil
+			}
+			if fresh.Status != contract.OrderPendingSubmit && fresh.Status != contract.OrderSubmitted && fresh.Status != contract.OrderPartiallyFilled {
+				return nil
+			}
+			if fresh.Status == contract.OrderPendingSubmit && fresh.SubmitStartedAt == nil {
+				return nil
+			}
+			ref, hasRef := orderRef(fresh)
+			q := broker.OrderQuery{Symbol: broker.Symbol(fresh.Symbol)}
+			if fresh.TradeDate != today {
+				from, err1 := market.ParseBeijingDate(fresh.TradeDate)
 				if err1 != nil {
 					return nil
 				}
@@ -279,17 +313,32 @@ func (e *Engine) ClosingReconcileOnce(ctx context.Context) {
 			if err != nil || !res.Complete {
 				return nil
 			}
-			ro := findRemoteByOrder(res.Items, o)
+			ro := findRemoteByOrder(res.Items, fresh)
 			if ro == nil {
 				// Cannot determine: mark unknown and pause active contract.
-				return e.st.ApplyOrderUpdate(ctx, store.OrderUpdateInput{OrderID: o.OrderID, Now: now, NewStatus: contract.OrderUnknown, FilledQty: &o.FilledQty, EventType: contract.EventOrderUnknown, PreserveContractStatus: false})
+				return e.st.ApplyOrderUpdate(ctx, store.OrderUpdateInput{OrderID: fresh.OrderID, Now: now, NewStatus: contract.OrderUnknown, FilledQty: &fresh.FilledQty, EventType: contract.EventOrderUnknown, PreserveContractStatus: false})
 			}
 			if ro.Status == broker.StatusUnknown {
-				return e.st.ApplyOrderUpdate(ctx, store.OrderUpdateInput{OrderID: o.OrderID, Now: now, NewStatus: contract.OrderUnknown, FilledQty: &o.FilledQty, EventType: contract.EventOrderUnknown, PreserveContractStatus: o.Status == contract.OrderUnknown})
+				return e.st.ApplyOrderUpdate(ctx, store.OrderUpdateInput{OrderID: fresh.OrderID, Now: now, NewStatus: contract.OrderUnknown, FilledQty: &fresh.FilledQty, EventType: contract.EventOrderUnknown, PreserveContractStatus: fresh.Status == contract.OrderUnknown})
 			}
-			return e.applyPolledOrderLocked(ctx, b, o, ro, now)
+			return e.applyPolledOrderLocked(ctx, b, fresh, ro, now)
 		})
 	}
 }
 
 var _ = account.BrokerUnavailableError{}
+
+func ptrString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	v := s
+	return &v
+}
+
+func samePtr(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}

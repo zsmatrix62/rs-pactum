@@ -10,24 +10,21 @@ import (
 	"github.com/zsmatrix62/rs-pactum/internal/store"
 )
 
-func (e *Engine) recoverAccount(ctx context.Context, key contract.AccountKey) {
+func (e *Engine) recoverAccount(ctx context.Context, key contract.AccountKey) bool {
 	state, err := e.acct.AutoLogin(ctx, key)
 	if err != nil {
 		e.log.Warn("startup account login failed", "account_key", key, "error", err)
-		if st := e.acct.State(key); st.Status == broker.SessionOffline {
-			// account state already records reason; no auto-retry bypass of hard lock
-		}
-		e.markRecovered(key)
-		return
+		return false
 	}
 	if state.Status != broker.SessionOnline {
-		e.markRecovered(key)
-		return
+		return false
 	}
 	if err := e.reconcileAccountStartup(ctx, key); err != nil {
 		e.log.Warn("startup reconcile failed", "account_key", key, "error", err)
+		return false
 	}
 	e.markRecovered(key)
+	return true
 }
 
 func (e *Engine) reconcileAccountStartup(ctx context.Context, key contract.AccountKey) error {
@@ -40,11 +37,14 @@ func (e *Engine) reconcileAccountStartup(ctx context.Context, key contract.Accou
 	}
 	now := e.clk.Now().UTC()
 	return e.acct.WithBroker(ctx, key, func(b broker.Broker) error {
-		bound, err := e.st.BoundBrokerOrderIDs(ctx, key)
-		if err != nil {
-			return err
-		}
-		for _, o := range orders {
+		for _, snap := range orders {
+			o, ferr := e.st.GetOrder(ctx, snap.OrderID)
+			if ferr != nil {
+				return ferr
+			}
+			if o.Status.Terminal() {
+				continue
+			}
 			if o.Status == contract.OrderPendingSubmit && o.SubmitStartedAt == nil {
 				_, _ = e.st.ReclaimStuckPendingSubmit(ctx, o.OrderID, now.Add(24*time.Hour), now)
 				continue
@@ -57,6 +57,10 @@ func (e *Engine) reconcileAccountStartup(ctx context.Context, key contract.Accou
 			}
 			if o.SubmitStartedAt == nil && o.Status != contract.OrderUnknown {
 				continue
+			}
+			bound, berr := e.st.BoundBrokerOrderIDs(ctx, key)
+			if berr != nil {
+				return berr
 			}
 			if err := e.reconcileUnboundOrder(ctx, b, o, bound, now); err != nil {
 				e.log.Warn("reconcile unbound order failed", "error", err, "order_id", o.OrderID)
@@ -138,7 +142,7 @@ func (e *Engine) reconcileUnboundOrder(ctx context.Context, b broker.Broker, o s
 		if string(ro.Symbol) != string(o.Symbol) || string(ro.Side) != string(side) || int64(ro.Qty) != int64(o.Qty) {
 			continue
 		}
-		if ro.AvgPriceCents != nil && int64(*ro.AvgPriceCents) != int64(o.LimitPriceCents) {
+		if ro.LimitPriceCents == nil || int64(*ro.LimitPriceCents) != int64(o.LimitPriceCents) {
 			continue
 		}
 		if !start.IsZero() && ro.OrderTime.Before(start) {
@@ -151,6 +155,9 @@ func (e *Engine) reconcileUnboundOrder(ctx context.Context, b broker.Broker, o s
 			continue
 		}
 		cands = append(cands, ro)
+	}
+	if len(cands) > 1 {
+		e.auditUnknownCandidates(ctx, o, cands, now)
 	}
 	if len(cands) == 1 {
 		ro := cands[0]

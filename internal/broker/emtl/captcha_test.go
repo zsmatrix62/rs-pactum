@@ -189,6 +189,7 @@ func TestSidecarBreakerHalfOpenRecovery(t *testing.T) {
 
 func TestSidecarUnixSocket(t *testing.T) {
 	dir := t.TempDir()
+	_ = os.Chmod(dir, 0o700)
 	sock := filepath.Join(dir, "ocr.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {

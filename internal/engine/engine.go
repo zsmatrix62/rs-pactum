@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +34,7 @@ type Engine struct {
 	log       *slog.Logger
 	ready     atomic.Bool
 	cancel    context.CancelFunc
+	rootCtx   context.Context
 	wg        sync.WaitGroup
 	recoverMu sync.Mutex
 	recovered map[contract.AccountKey]bool
@@ -45,6 +48,28 @@ func New(st *store.Store, acct *account.Service, quotes market.QuoteSource, cal 
 		log = slog.Default()
 	}
 	return &Engine{st: st, acct: acct, quotes: quotes, calendar: cal, clk: clk, cfg: cfg, log: log, recovered: map[contract.AccountKey]bool{}}
+}
+
+func (e *Engine) rootContext() context.Context {
+	if e.rootCtx != nil {
+		return e.rootCtx
+	}
+	return context.Background()
+}
+
+func (e *Engine) safeGo(name string, fn func()) {
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		defer func() {
+			if v := recover(); v != nil {
+				buf := make([]byte, 4096)
+				n := runtime.Stack(buf, false)
+				e.log.Error("goroutine panic recovered", "goroutine", name, "panic_type", fmt.Sprintf("%T", v), "stack", strings.TrimSpace(string(buf[:n])))
+			}
+		}()
+		fn()
+	}()
 }
 
 func NewID(prefix string) (string, error) {
@@ -93,7 +118,11 @@ func (e *Engine) calendarAvailable(ctx context.Context, now time.Time) (bool, er
 	if today < meta.RangeStart || next > meta.RangeEnd {
 		return false, nil
 	}
-	return true, nil
+	hasNext, err := e.st.HasTradingDayOnOrAfter(ctx, market.DateOnly(now))
+	if err != nil {
+		return false, err
+	}
+	return hasNext, nil
 }
 
 func (e *Engine) RefreshCalendar(ctx context.Context) error {
@@ -112,11 +141,24 @@ func (e *Engine) RefreshCalendar(ctx context.Context) error {
 }
 
 func (e *Engine) ensureCalendar(ctx context.Context) error {
-	ok, err := e.calendarAvailable(ctx, e.clk.Now())
+	now := e.clk.Now()
+	ok, err := e.calendarAvailable(ctx, now)
 	if err != nil {
 		return err
 	}
+	needsDaily := false
 	if ok {
+		meta, merr := e.st.CalendarMeta(ctx)
+		if merr != nil {
+			if !errors.Is(merr, store.ErrNotFound) {
+				return merr
+			}
+			needsDaily = true
+		} else if meta.RefreshedAt.Before(e.lastCalendarRefreshTarget(now)) {
+			needsDaily = true
+		}
+	}
+	if ok && !needsDaily {
 		return nil
 	}
 	if err := e.RefreshCalendar(ctx); err != nil {
@@ -130,6 +172,44 @@ func (e *Engine) ensureCalendar(ctx context.Context) error {
 		return ErrCalendarUnavailable
 	}
 	return nil
+}
+
+func (e *Engine) calendarRefreshHourMinute() (int, int) {
+	raw := e.cfg.CalendarRefreshAt
+	if raw == "" {
+		raw = "08:30"
+	}
+	var h, m int
+	if _, err := fmt.Sscanf(raw, "%d:%d", &h, &m); err != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 8, 30
+	}
+	return h, m
+}
+
+func (e *Engine) calendarRefreshAtFor(year int, month time.Month, day int) time.Time {
+	h, m := e.calendarRefreshHourMinute()
+	return time.Date(year, month, day, h, m, 0, 0, market.BeijingLocation())
+}
+
+// lastCalendarRefreshTarget returns the most recent scheduled refresh instant at or before now.
+func (e *Engine) lastCalendarRefreshTarget(now time.Time) time.Time {
+	local := now.In(market.BeijingLocation())
+	target := e.calendarRefreshAtFor(local.Year(), local.Month(), local.Day())
+	if now.Before(target) {
+		prev := local.AddDate(0, 0, -1)
+		target = e.calendarRefreshAtFor(prev.Year(), prev.Month(), prev.Day())
+	}
+	return target
+}
+
+func (e *Engine) nextCalendarRefreshTarget(now time.Time) time.Time {
+	local := now.In(market.BeijingLocation())
+	target := e.calendarRefreshAtFor(local.Year(), local.Month(), local.Day())
+	if !now.Before(target) {
+		next := local.AddDate(0, 0, 1)
+		target = e.calendarRefreshAtFor(next.Year(), next.Month(), next.Day())
+	}
+	return target
 }
 
 func (e *Engine) CreateContract(ctx context.Context, callerID contract.CallerID, spec contract.Spec) (store.CreateResult, error) {

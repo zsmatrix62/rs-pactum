@@ -140,13 +140,6 @@ func Migrate(ctx context.Context, rawDSN string, dryRun bool) ([]MigrationPlan, 
 	}
 	migLock := lockName("pactum_migrate:", serverUUID, dbName.String)
 	serveLock := lockName("pactum_serve:", serverUUID, dbName.String)
-	var serveUsed sql.NullInt64
-	if err := conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?)", serveLock).Scan(&serveUsed); err != nil {
-		return nil, err
-	}
-	if serveUsed.Valid {
-		return nil, fmt.Errorf("serve is running; refuse online migration")
-	}
 	var got sql.NullInt64
 	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 10)", migLock).Scan(&got); err != nil {
 		return nil, err
@@ -158,6 +151,13 @@ func Migrate(ctx context.Context, rawDSN string, dryRun bool) ([]MigrationPlan, 
 		var released sql.NullInt64
 		_ = conn.QueryRowContext(context.Background(), "SELECT RELEASE_LOCK(?)", migLock).Scan(&released)
 	}()
+	var serveUsed sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?)", serveLock).Scan(&serveUsed); err != nil {
+		return nil, err
+	}
+	if serveUsed.Valid {
+		return nil, fmt.Errorf("serve is running; refuse online migration")
+	}
 	applied := make(map[uint32][32]byte)
 	if !dryRun {
 		if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS pctm_schema_migrations (

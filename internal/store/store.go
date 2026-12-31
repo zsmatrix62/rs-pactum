@@ -33,18 +33,42 @@ type UniqueConflict struct {
 
 func (e *UniqueConflict) Error() string { return "unique constraint conflict: " + e.Constraint }
 
-type Store struct {
-	db *sql.DB
+type Options struct {
+	MaxOpen         int
+	MaxIdle         int
+	ConnMaxLifetime time.Duration
+	ConnMaxIdleTime time.Duration
+	MaxAuditBytes   int
+	TxTimeout       time.Duration
 }
 
-func New(db *sql.DB) *Store { return &Store{db: db} }
+type Store struct {
+	db            *sql.DB
+	maxAuditBytes int
+	txTimeout     time.Duration
+}
+
+func New(db *sql.DB) *Store {
+	return &Store{db: db, maxAuditBytes: defaultMaxAuditBytes, txTimeout: 10 * time.Second}
+}
+
+func (s *Store) SetMaxAuditBytes(n int) {
+	if n > 0 {
+		s.maxAuditBytes = n
+	}
+}
 
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) DB() *sql.DB { return s.db }
 
-// Open opens MySQL with mandatory session parameters and pool sizing.
+// Open opens MySQL with mandatory session parameters and default pool sizing.
 func Open(ctx context.Context, rawDSN string) (*Store, error) {
+	return OpenWithOptions(ctx, rawDSN, Options{MaxOpen: 20, MaxIdle: 10, ConnMaxLifetime: 5 * time.Minute, ConnMaxIdleTime: time.Minute, MaxAuditBytes: defaultMaxAuditBytes, TxTimeout: 10 * time.Second})
+}
+
+// OpenWithOptions opens MySQL with mandatory session parameters and pool sizing.
+func OpenWithOptions(ctx context.Context, rawDSN string, opts Options) (*Store, error) {
 	cfg, err := mysql.ParseDSN(rawDSN)
 	if err != nil {
 		return nil, fmt.Errorf("parse dsn: %w", err)
@@ -69,15 +93,36 @@ func Open(ctx context.Context, rawDSN string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(20)
-	db.SetMaxIdleConns(10)
-	db.SetConnMaxLifetime(5 * time.Minute)
-	db.SetConnMaxIdleTime(time.Minute)
+	if opts.MaxOpen <= 0 {
+		opts.MaxOpen = 20
+	}
+	if opts.MaxIdle < 0 {
+		opts.MaxIdle = 0
+	}
+	if opts.MaxIdle > opts.MaxOpen {
+		opts.MaxIdle = opts.MaxOpen
+	}
+	if opts.ConnMaxLifetime <= 0 {
+		opts.ConnMaxLifetime = 5 * time.Minute
+	}
+	if opts.ConnMaxIdleTime <= 0 {
+		opts.ConnMaxIdleTime = time.Minute
+	}
+	if opts.MaxAuditBytes <= 0 {
+		opts.MaxAuditBytes = defaultMaxAuditBytes
+	}
+	if opts.TxTimeout <= 0 {
+		opts.TxTimeout = 10 * time.Second
+	}
+	db.SetMaxOpenConns(opts.MaxOpen)
+	db.SetMaxIdleConns(opts.MaxIdle)
+	db.SetConnMaxLifetime(opts.ConnMaxLifetime)
+	db.SetConnMaxIdleTime(opts.ConnMaxIdleTime)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping mysql: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, maxAuditBytes: opts.MaxAuditBytes, txTimeout: opts.TxTimeout}, nil
 }
 
 // AssertSession verifies server version and mandatory session settings.
@@ -150,24 +195,33 @@ func isLockTimeout(err error) bool {
 }
 
 // withTx runs fn in a transaction, retrying deadlocks up to 3 times.
-func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
+func (s *Store) withTx(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
 	var err error
+	timeout := s.txTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
 	for attempt := 0; attempt < 3; attempt++ {
-		tx, txErr := s.db.BeginTx(ctx, nil)
+		txCtx, cancel := context.WithTimeout(ctx, timeout)
+		tx, txErr := s.db.BeginTx(txCtx, nil)
 		if txErr != nil {
+			cancel()
 			return txErr
 		}
-		err = fn(tx)
+		err = fn(txCtx, tx)
 		if err == nil {
 			if cerr := tx.Commit(); cerr != nil {
+				cancel()
 				if isDeadlock(cerr) {
 					continue
 				}
 				return cerr
 			}
+			cancel()
 			return nil
 		}
 		_ = tx.Rollback()
+		cancel()
 		if !isDeadlock(err) {
 			return err
 		}

@@ -102,3 +102,10 @@
 - **EMTL 实盘不碰**：只验证协议层/假适配器。
 - 必测故障/异常：提交/认领/崩溃窗口、未发出 pending_submit、撤单异步/失败、行情/日历缺失、账户重登/限频/密钥轮换、并发幂等/唯一约束/事件游标、跨调用方隔离、控制竞态、持久化约束。
 - 验收：需求追溯矩阵 + P0 全过（下单安全含不超买/超卖、状态机、幂等并发、重启恢复、凭据安全、审计）+ 两套基线全量跑完 + 有意差异记录 + 结果留档。
+
+## 实现审查取舍（第 1-2 轮）
+
+- **共享 MySQL TLS**：按用户要求复用 `redshift-z` 的共享 MySQL 账号；该实例当前未开启服务端 TLS（连接测试返回 server does not support TLS），若在配置层强制 `tls=true` 项目将无法启动。默认保留 DSN 严格参数校验（`parseTime=true&loc=UTC&clientFoundRows=true`、禁用多语句），并拒绝 `skip-verify`/`false`/`preferred`；待基础设施启用 TLS 后应在 `db.dsn`/`db.migrate_dsn` 添加 `tls=true`，同时在部署文档中把“跨主机强制 TLS”作为上线门禁审计项。
+- **测试数据库隔离**：测试复用共享实例的同一库并串行（`-p 1`），每个测试动态清理 `pctm_*` 表（保留 `pctm_schema_migrations`），因为 DDL 账号权限仅限该库；CI 每次运行使用独立 MySQL service 容器。
+- **TDX 行情日期**：TDX `SecurityQuotes` 响应无交易日期字段，行情日期由北京时间时钟与 `ObservedAt` 表达；引擎仍按当前北京时间交易日校验并使用，部署需保证 NTP 与网络延迟可控。
+- **回放覆盖**：回放补入提交 unknown→暂停、unknown 认领→resume、14:57 边界拒绝、超时撤单 4 个 P0 场景（含基本买入共 5 个）；崩溃窗口与 pending_submit 重启认领由引擎集成测试（真实 MySQL + 假时钟/假券商）覆盖。

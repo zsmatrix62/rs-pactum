@@ -14,7 +14,7 @@ func (s *Store) ReplaceCalendar(ctx context.Context, dates []time.Time, rangeSta
 	if len(dates) == 0 {
 		return errors.New("calendar dates empty")
 	}
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM pctm_trading_calendar`); err != nil {
 			return err
 		}
@@ -24,12 +24,12 @@ func (s *Store) ReplaceCalendar(ctx context.Context, dates []time.Time, rangeSta
 		}
 		defer stmt.Close()
 		for _, d := range dates {
-			if _, err := stmt.ExecContext(ctx, d.UTC()); err != nil {
+			if _, err := stmt.ExecContext(ctx, d.Format("2006-01-02")); err != nil {
 				return err
 			}
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO pctm_trading_calendar_meta(id, range_start, range_end, refreshed_at) VALUES(1, ?, ?, ?)
- ON DUPLICATE KEY UPDATE range_start=VALUES(range_start), range_end=VALUES(range_end), refreshed_at=VALUES(refreshed_at)`, rangeStart.UTC(), rangeEnd.UTC(), now.UTC())
+ ON DUPLICATE KEY UPDATE range_start=VALUES(range_start), range_end=VALUES(range_end), refreshed_at=VALUES(refreshed_at)`, rangeStart.Format("2006-01-02"), rangeEnd.Format("2006-01-02"), now.UTC())
 		return err
 	})
 }
@@ -53,16 +53,24 @@ func (s *Store) CalendarMeta(ctx context.Context) (CalendarMetaRow, error) {
 
 func (s *Store) IsTradingDay(ctx context.Context, date time.Time) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pctm_trading_calendar WHERE trade_date=?`, date.UTC()).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pctm_trading_calendar WHERE trade_date=?`, date.Format("2006-01-02")).Scan(&n)
 	if err != nil {
 		return false, err
 	}
 	return n == 1, nil
 }
 
+func (s *Store) HasTradingDayOnOrAfter(ctx context.Context, date time.Time) (bool, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pctm_trading_calendar WHERE trade_date>=? LIMIT 1`, date.Format("2006-01-02")).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // ListTradingDays returns dates in [from, to] (Beijing date values normalized to UTC date).
 func (s *Store) ListTradingDays(ctx context.Context, from, to time.Time) ([]time.Time, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT trade_date FROM pctm_trading_calendar WHERE trade_date BETWEEN ? AND ? ORDER BY trade_date`, from.UTC(), to.UTC())
+	rows, err := s.db.QueryContext(ctx, `SELECT trade_date FROM pctm_trading_calendar WHERE trade_date BETWEEN ? AND ? ORDER BY trade_date`, from.Format("2006-01-02"), to.Format("2006-01-02"))
 	if err != nil {
 		return nil, err
 	}

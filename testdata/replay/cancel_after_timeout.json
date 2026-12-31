@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "scenario_id": "cancel_after_timeout",
+  "kind": "cancel_after_timeout",
+  "contract": {
+    "client_contract_id": "replay-cancel-timeout",
+    "type": "buy",
+    "symbol": "600519.SH",
+    "quantity": {"unit": "shares", "value": 100},
+    "valid_until": "2026-12-31T15:00:00+08:00",
+    "price": {"mode": "limit", "limit_price": 1650.00},
+    "params": {"cancel_after_seconds": 1}
+  },
+  "signal": {"signal_id": "replay-sig-cancel", "kind": "buy"},
+  "expect": {"signal_result": "accepted", "contract_status": "completed", "order_status": "submitted", "cancel_calls": 1}
+}

@@ -1,0 +1,62 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz-and-integration:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: pactum_nightly
+          MYSQL_USER: pactum
+          MYSQL_PASSWORD: pactum
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -upactum -ppactum"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      PACTUM_TEST_MYSQL_DSN: "pactum:pactum@tcp(127.0.0.1:3306)/pactum_nightly?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4"
+      PACTUM_TEST_REQUIRE_DB: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: race integration suite (count=2)
+        run: go test -race -count=2 -p 1 -timeout 15m ./...
+      - name: short fuzz seeds
+        run: |
+          go test -run '^$' -fuzz=FuzzParseCreateContract -fuzztime=30s ./internal/contract
+          go test -run '^$' -fuzz=FuzzPlan -fuzztime=30s ./internal/pricing
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+
+  e2e-miaoxiang:
+    # Secrets are scoped to the protected environment (configure required reviewers in GitHub)
+    # and this job only runs from main/tags, never from an arbitrary dispatched branch.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    environment: pactum-e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: real miaoxiang read-only e2e
+        env:
+          PACTUM_MIAOXIANG_API_KEY: ${{ secrets.PACTUM_MIAOXIANG_API_KEY }}
+          PACTUM_MIAOXIANG_BASE_URL: ${{ secrets.PACTUM_MIAOXIANG_BASE_URL }}
+          PACTUM_TEST_REQUIRE_E2E: "1"
+        run: go test -count=1 -tags integration -timeout 5m ./test/e2e

@@ -19,6 +19,9 @@ import (
 func TestMiaoxiangReadOnlyLogin(t *testing.T) {
 	apiKey := strings.TrimSpace(os.Getenv("PACTUM_MIAOXIANG_API_KEY"))
 	if apiKey == "" {
+		if os.Getenv("PACTUM_TEST_REQUIRE_E2E") == "1" {
+			t.Fatal("integration: PACTUM_MIAOXIANG_API_KEY is required")
+		}
 		t.Skip("integration: PACTUM_MIAOXIANG_API_KEY not set")
 	}
 	base := os.Getenv("PACTUM_MIAOXIANG_BASE_URL")
@@ -38,5 +41,12 @@ func TestMiaoxiangReadOnlyLogin(t *testing.T) {
 	}
 	if snap.ObservedAt.IsZero() {
 		t.Fatalf("snapshot missing observed_at")
+	}
+	caps := adapter.Capabilities()
+	if caps.HasSession || caps.OrderReportsComplete || caps.OddLotSellAllowed || !caps.CancelIsAsync {
+		t.Fatalf("unexpected capabilities: %+v", caps)
+	}
+	if _, err := adapter.Orders(ctx, broker.OrderQuery{}); err != nil {
+		t.Fatalf("orders query failed: %v", err)
 	}
 }

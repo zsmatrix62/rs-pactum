@@ -111,7 +111,7 @@ func (r *cursor) price() (int64, error) {
 		return 0, err
 	}
 	sign := first&0x40 != 0
-	result := int64(first & 0x3F)
+	magnitude := uint64(first & 0x3F)
 	shift := uint(6)
 	if first&0x80 != 0 {
 		for {
@@ -122,13 +122,21 @@ func (r *cursor) price() (int64, error) {
 			if shift >= 63 {
 				return 0, fmt.Errorf("%w: price varint too long", ErrDecode)
 			}
-			result |= int64(b&0x7F) << shift
+			chunk := uint64(b & 0x7F)
+			if chunk > math.MaxInt64>>shift {
+				return 0, fmt.Errorf("%w: price varint overflow", ErrDecode)
+			}
+			magnitude |= chunk << shift
 			shift += 7
 			if b&0x80 == 0 {
 				break
 			}
 		}
 	}
+	if magnitude > math.MaxInt64 {
+		return 0, fmt.Errorf("%w: price varint overflow", ErrDecode)
+	}
+	result := int64(magnitude)
 	if sign {
 		return -result, nil
 	}

@@ -58,9 +58,9 @@ type LotRule struct {
 func RuleFor(board Board) LotRule {
 	switch board {
 	case BoardSTAR:
-		return LotRule{BuyMin: 200, BuyStep: 0, SellMin: 1, SellStep: 0}
+		return LotRule{BuyMin: 200, BuyStep: 0, SellMin: 200, SellStep: 0}
 	case BoardBSE:
-		return LotRule{BuyMin: 100, BuyStep: 0, SellMin: 1, SellStep: 0}
+		return LotRule{BuyMin: 100, BuyStep: 0, SellMin: 100, SellStep: 0}
 	default: // Main / GEM
 		return LotRule{BuyMin: 100, BuyStep: 100, SellMin: 100, SellStep: 100}
 	}

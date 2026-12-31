@@ -13,11 +13,12 @@ import (
 
 // Config configures one EMTL account adapter instance.
 type Config struct {
-	BaseURL    string
-	HTTPClient *http.Client
-	Timeout    time.Duration
-	Captcha    CaptchaSolver
-	Sleep      func(context.Context, time.Duration) error
+	BaseURL        string
+	HTTPClient     *http.Client
+	Timeout        time.Duration
+	Captcha        CaptchaSolver
+	CaptchaTimeout time.Duration
+	Sleep          func(context.Context, time.Duration) error
 }
 
 // ClientConfig is an alias used by the low-level Client constructor.
@@ -136,7 +137,7 @@ func postSendMaybeSent(err error) bool {
 
 func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.SessionState, error) {
 	username := strings.TrimSpace(req.Credential.Username)
-	password := strings.TrimSpace(req.Credential.Password)
+	password := req.Credential.Password
 	offline := broker.SessionState{Status: broker.SessionOffline}
 	if username == "" || password == "" {
 		a.client.clearValidateKey()
@@ -207,7 +208,7 @@ func parsePositionRow(pr PositionRow) (broker.Position, bool) {
 		return broker.Position{}, false
 	}
 	if total < 0 {
-		total = 0
+		return broker.Position{}, false
 	}
 	sellable := int64(0)
 	usedKysl := false
@@ -215,18 +216,22 @@ func parsePositionRow(pr PositionRow) (broker.Position, bool) {
 		s := strings.TrimSpace(string(*pr.Kysl))
 		if s != "" {
 			usedKysl = true
-			if v, ok := ParseIntString(s); ok {
-				sellable = v
+			v, ok := ParseIntString(s)
+			if !ok {
+				return broker.Position{}, false
 			}
+			sellable = v
 		}
 	}
 	if !usedKysl {
 		if pr.Sssl != nil {
 			s := strings.TrimSpace(string(*pr.Sssl))
 			if s != "" {
-				if v, ok := ParseIntString(s); ok {
-					sellable = v
+				v, ok := ParseIntString(s)
+				if !ok {
+					return broker.Position{}, false
 				}
+				sellable = v
 			}
 		}
 	}
@@ -269,11 +274,11 @@ func (a *Adapter) Snapshot(ctx context.Context) (broker.AccountSnapshot, error) 
 	for _, raw := range asset.Positions {
 		var pr PositionRow
 		if err := json.Unmarshal(raw, &pr); err != nil {
-			continue
+			return broker.AccountSnapshot{}, brokerError(decodeError("invalid position row: "+err.Error()), false)
 		}
 		pos, ok := parsePositionRow(pr)
 		if !ok {
-			continue
+			return broker.AccountSnapshot{}, brokerError(decodeError("invalid or incomplete position row"), false)
 		}
 		positions = append(positions, pos)
 	}
@@ -353,7 +358,7 @@ func parseSide(row OrderRow) (broker.Side, bool) {
 	if strings.Contains(mmsm, "卖") {
 		return broker.SideSell, true
 	}
-	return "", true
+	return "", false
 }
 
 func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
@@ -366,13 +371,13 @@ func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
 		return broker.RemoteOrder{}, false
 	}
 	qty, ok := ParseIntString(row.Wtsl.Trim())
-	if !ok || qty < 0 {
+	if !ok || qty <= 0 {
 		return broker.RemoteOrder{}, false
 	}
 	filled := int64(0)
 	if raw := row.Cjsl.Trim(); raw != "" {
 		v, ok := ParseIntString(raw)
-		if !ok || v < 0 {
+		if !ok || v < 0 || v > qty {
 			return broker.RemoteOrder{}, false
 		}
 		filled = v
@@ -381,17 +386,20 @@ func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
 	if !ok {
 		return broker.RemoteOrder{}, false
 	}
-	symbol := broker.Symbol("")
-	if code := row.Zqdm.Trim(); code != "" {
-		s, ok := deriveSymbol(code, row.Market.Trim())
-		if !ok {
-			return broker.RemoteOrder{}, false
-		}
-		symbol = s
+	code := row.Zqdm.Trim()
+	if code == "" {
+		return broker.RemoteOrder{}, false
+	}
+	symbol, ok := deriveSymbol(code, row.Market.Trim())
+	if !ok {
+		return broker.RemoteOrder{}, false
 	}
 	clock := row.Wtsj.Trim()
 	if clock == "" {
 		clock = row.Wtsj2.Trim()
+	}
+	if clock == "" {
+		return broker.RemoteOrder{}, false
 	}
 	orderTime, ok := parseMarketTime(orderDate, clock)
 	if !ok {
@@ -417,6 +425,15 @@ func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
 			avgPrice = &v
 		}
 	}
+	var limitPrice *broker.PriceCents
+	if raw := row.Wtjg.Trim(); raw != "" {
+		cents, ok := ParseDecimalCents(raw)
+		if !ok || cents <= 0 {
+			return broker.RemoteOrder{}, false
+		}
+		v := broker.PriceCents(cents)
+		limitPrice = &v
+	}
 	return broker.RemoteOrder{
 		Ref: broker.OrderRef{
 			ID:      orderDate + "_" + orderNo,
@@ -424,15 +441,16 @@ func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
 			Date:    orderDate,
 			Symbol:  symbol,
 		},
-		Symbol:        symbol,
-		Side:          side,
-		Qty:           broker.Qty(qty),
-		FilledQty:     broker.Qty(filled),
-		AvgPriceCents: avgPrice,
-		Status:        status,
-		RawStatus:     rawStatus,
-		RejectReason:  rejectReason,
-		OrderTime:     orderTime,
+		Symbol:          symbol,
+		Side:            side,
+		Qty:             broker.Qty(qty),
+		FilledQty:       broker.Qty(filled),
+		LimitPriceCents: limitPrice,
+		AvgPriceCents:   avgPrice,
+		Status:          status,
+		RawStatus:       rawStatus,
+		RejectReason:    rejectReason,
+		OrderTime:       orderTime,
 	}, true
 }
 
@@ -445,19 +463,11 @@ func remoteFillFromRow(row TradeRow) (broker.RemoteFill, bool) {
 	if cjbh == "" {
 		return broker.RemoteFill{}, false
 	}
-	orderDateRaw := row.Wtrq.Trim()
-	if orderDateRaw == "" {
-		orderDateRaw = row.Cjrq.Trim()
-	}
-	orderDate, ok := NormalizeDate(orderDateRaw)
+	orderDate, ok := NormalizeDate(row.Wtrq.Trim())
 	if !ok {
 		return broker.RemoteFill{}, false
 	}
-	tradeDateRaw := row.Cjrq.Trim()
-	if tradeDateRaw == "" {
-		tradeDateRaw = orderDateRaw
-	}
-	tradeDate, ok := NormalizeDate(tradeDateRaw)
+	tradeDate, ok := NormalizeDate(row.Cjrq.Trim())
 	if !ok {
 		return broker.RemoteFill{}, false
 	}
@@ -488,13 +498,13 @@ func remoteFillFromRow(row TradeRow) (broker.RemoteFill, bool) {
 	if !ok || qty <= 0 {
 		return broker.RemoteFill{}, false
 	}
-	symbol := broker.Symbol("")
-	if code := row.Zqdm.Trim(); code != "" {
-		s, ok := deriveSymbol(code, row.Market.Trim())
-		if !ok {
-			return broker.RemoteFill{}, false
-		}
-		symbol = s
+	code := row.Zqdm.Trim()
+	if code == "" {
+		return broker.RemoteFill{}, false
+	}
+	symbol, ok := deriveSymbol(code, row.Market.Trim())
+	if !ok {
+		return broker.RemoteFill{}, false
 	}
 	return broker.RemoteFill{
 		Ref: broker.OrderRef{
@@ -574,6 +584,9 @@ func (a *Adapter) Orders(ctx context.Context, q broker.OrderQuery) (broker.Order
 	if err != nil {
 		return broker.OrderList{}, brokerError(err, false)
 	}
+	if !resp.DataPresent {
+		return broker.OrderList{}, brokerError(decodeError("orders response missing Data"), false)
+	}
 	rawCount := len(resp.Data)
 	complete := true
 	if resp.Count != nil && resp.Count.Valid && resp.Count.Value > int64(rawCount) {
@@ -627,6 +640,9 @@ func (a *Adapter) queryHistoryOrders(ctx context.Context, q broker.OrderQuery, l
 		resp, err := a.client.QueryHistoryOrders(ctx, int64(remaining), w.start, w.end)
 		if err != nil {
 			return broker.OrderList{}, brokerError(err, false)
+		}
+		if !resp.DataPresent {
+			return broker.OrderList{}, brokerError(decodeError("history orders response missing Data"), false)
 		}
 		rawCount := len(resp.Data)
 		if resp.Count != nil && resp.Count.Valid && resp.Count.Value > int64(rawCount) {
@@ -697,6 +713,9 @@ func (a *Adapter) Trades(ctx context.Context, q broker.TradeQuery) (broker.Trade
 	if err != nil {
 		return broker.TradeList{}, brokerError(err, false)
 	}
+	if !resp.DataPresent {
+		return broker.TradeList{}, &broker.BrokerError{Kind: broker.ErrDecode, MaybeSent: false, RawSummary: "trades response missing Data"}
+	}
 	rawCount := len(resp.Data)
 	complete := true
 	if resp.Count != nil && resp.Count.Valid && resp.Count.Value > int64(rawCount) {
@@ -747,6 +766,9 @@ func (a *Adapter) queryHistoryTrades(ctx context.Context, q broker.TradeQuery, l
 		resp, err := a.client.QueryHistoryTrades(ctx, int64(remaining), w.start, w.end)
 		if err != nil {
 			return broker.TradeList{}, brokerError(err, false)
+		}
+		if !resp.DataPresent {
+			return broker.TradeList{}, &broker.BrokerError{Kind: broker.ErrDecode, MaybeSent: false, RawSummary: "history trades response missing Data"}
 		}
 		rawCount := len(resp.Data)
 		if resp.Count != nil && resp.Count.Valid && resp.Count.Value > int64(rawCount) {
@@ -938,15 +960,6 @@ func ymdCompare(a, b ymd) int {
 	return 0
 }
 
-func shiftYears(date ymd, years int) ymd {
-	y := date.y + years
-	d := date.d
-	if date.m == 2 && date.d == 29 && !isLeapYear(y) {
-		d = 28
-	}
-	return ymd{y: y, m: date.m, d: d}
-}
-
 func nextDay(date ymd) ymd {
 	last := daysInMonth(date.y, date.m)
 	if date.d < last {
@@ -986,11 +999,18 @@ func historyWindows(startRaw, endRaw string) ([]historyWindow, error) {
 	if ymdCompare(start, end) > 0 {
 		return nil, invalidInputError("历史查询起始日期不能晚于结束日期")
 	}
-	const maxHistoryYears = 2
+	const maxHistoryDays = 730
 	windows := make([]historyWindow, 0, 4)
 	cursorEnd := end
 	for {
-		earliest := nextDay(shiftYears(cursorEnd, -maxHistoryYears))
+		earliest := cursorEnd
+		for i := 1; i < maxHistoryDays; i++ {
+			prev, ok := previousDay(earliest)
+			if !ok {
+				break
+			}
+			earliest = prev
+		}
 		windowStart := earliest
 		if ymdCompare(earliest, start) < 0 {
 			windowStart = start

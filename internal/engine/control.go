@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -65,13 +66,13 @@ func (e *Engine) ResumeContract(ctx context.Context, callerID contract.CallerID,
 		if err != nil {
 			return err
 		}
-		bound, err := e.st.BoundBrokerOrderIDs(ctx, c.Spec.AccountKey)
-		if err != nil {
-			return err
-		}
 		for _, o := range orders {
 			if o.Status != contract.OrderUnknown {
 				continue
+			}
+			bound, berr := e.st.BoundBrokerOrderIDs(ctx, c.Spec.AccountKey)
+			if berr != nil {
+				return berr
 			}
 			if err := e.resolveUnknownOrderLocked(ctx, b, c, o, bound, now); err != nil {
 				return err
@@ -143,7 +144,15 @@ func (e *Engine) resolveUnknownOrderLocked(ctx context.Context, b broker.Broker,
 		if o.BrokerOrderDate != nil {
 			ref.Date = *o.BrokerOrderDate
 		}
-		list, err := b.Orders(ctx, broker.OrderQuery{Ref: &ref})
+		q := broker.OrderQuery{Ref: &ref}
+		today := market.BeijingDate(now)
+		if o.TradeDate != "" && o.TradeDate != today {
+			if from, perr := market.ParseBeijingDate(o.TradeDate); perr == nil {
+				to := from
+				q.From, q.To = &from, &to
+			}
+		}
+		list, err := b.Orders(ctx, q)
 		if err != nil {
 			return &account.BrokerUnavailableError{Reason: "broker_unavailable", Err: err}
 		}
@@ -156,7 +165,15 @@ func (e *Engine) resolveUnknownOrderLocked(ctx context.Context, b broker.Broker,
 		}
 		return e.applyRemoteOrderLocked(ctx, c.CallerID, c, o, match, true, now)
 	}
-	list, err := b.Orders(ctx, broker.OrderQuery{Symbol: broker.Symbol(o.Symbol)})
+	q := broker.OrderQuery{Symbol: broker.Symbol(o.Symbol)}
+	today := market.BeijingDate(now)
+	if o.TradeDate != "" && o.TradeDate != today {
+		if from, perr := market.ParseBeijingDate(o.TradeDate); perr == nil {
+			to := from
+			q.From, q.To = &from, &to
+		}
+	}
+	list, err := b.Orders(ctx, q)
 	if err != nil {
 		return &account.BrokerUnavailableError{Reason: "broker_unavailable", Err: err}
 	}
@@ -182,8 +199,7 @@ func (e *Engine) resolveUnknownOrderLocked(ctx context.Context, b broker.Broker,
 		if string(ro.Symbol) != string(o.Symbol) || string(ro.Side) != string(side) || int64(ro.Qty) != int64(o.Qty) {
 			continue
 		}
-		if ro.AvgPriceCents != nil && int64(*ro.AvgPriceCents) != int64(o.LimitPriceCents) {
-			// Price equality: use AvgPriceCents only when available; otherwise check limit via remote? no price field in RemoteOrder besides AvgPriceCents.
+		if ro.LimitPriceCents == nil || int64(*ro.LimitPriceCents) != int64(o.LimitPriceCents) {
 			continue
 		}
 		if ro.OrderTime.Before(start) || ro.OrderTime.After(end.Add(5*time.Second)) {
@@ -193,6 +209,9 @@ func (e *Engine) resolveUnknownOrderLocked(ctx context.Context, b broker.Broker,
 			continue
 		}
 		candidates = append(candidates, ro)
+	}
+	if len(candidates) > 1 {
+		e.auditUnknownCandidates(ctx, o, candidates, now)
 	}
 	if len(candidates) != 1 {
 		return store.ErrResumeBlocked
@@ -337,4 +356,34 @@ func orderRef(o store.OrderRow) (broker.OrderRef, bool) {
 		return ref, false
 	}
 	return ref, true
+}
+
+type unknownCandidateAudit struct {
+	CandidateCount int                     `json:"candidate_count"`
+	Candidates     []unknownCandidateEntry `json:"candidates"`
+}
+
+type unknownCandidateEntry struct {
+	ID         string `json:"id"`
+	ShortID    string `json:"short_id,omitempty"`
+	Status     string `json:"status"`
+	Qty        int64  `json:"qty"`
+	LimitCents int64  `json:"limit_cents"`
+}
+
+func (e *Engine) auditUnknownCandidates(ctx context.Context, o store.OrderRow, cands []broker.RemoteOrder, now time.Time) {
+	entries := make([]unknownCandidateEntry, 0, len(cands))
+	for _, ro := range cands {
+		var lim int64
+		if ro.LimitPriceCents != nil {
+			lim = int64(*ro.LimitPriceCents)
+		}
+		entries = append(entries, unknownCandidateEntry{ID: ro.Ref.ID, ShortID: ro.Ref.ShortID, Status: ro.RawStatus, Qty: int64(ro.Qty), LimitCents: lim})
+	}
+	payload, err := json.Marshal(unknownCandidateAudit{CandidateCount: len(cands), Candidates: entries})
+	if err != nil {
+		return
+	}
+	oid := o.OrderID
+	_ = e.st.AppendAudit(ctx, store.AuditInput{OrderID: &oid, Kind: contract.AuditOrderUnknownClaim, Payload: payload, At: now})
 }

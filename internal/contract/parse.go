@@ -25,6 +25,7 @@ func ParseCreateContract(raw []byte) (Spec, error) {
 		price                             Price
 		params                            Params
 		paramsSet                         bool
+		paramsSeen                        []string
 		validUntil                        time.Time
 		cancelAfter                       *int64
 	)
@@ -114,18 +115,19 @@ func ParseCreateContract(raw []byte) (Spec, error) {
 			// Type may be parsed after params in the JSON object; decode shape-exhaustively
 			// after inspecting type using a permissive two-pass only for ordering: defer handling.
 			// To preserve exact field paths we parse into a raw-free recursive schema now using
-			// placeholder type if type is not yet known. JSON order should not matter, so we
+			// temporary type if type is not yet known. JSON order should not matter, so we
 			// record whether this is an object and parse after top-level fields.
 			// Fast path: token stream cannot be re-read; decode object generically is forbidden.
 			// We therefore require params to be parsed with the handler map derived from type;
 			// if type appeared later, we cannot know. Order-independent handling uses the union
 			// rules: base allows no fields; repeat allows repeat fields. We parse union fields
 			// and reject core fields only after type is known.
-			p, err := parseParamsUnion(d, path)
+			p, seen, err := parseParamsUnion(d, path)
 			if err != nil {
 				return err
 			}
 			params = p
+			paramsSeen = seen
 			return nil
 		},
 	}
@@ -137,10 +139,8 @@ func ParseCreateContract(raw []byte) (Spec, error) {
 	}
 	ct := ContractType(typ)
 	if !ct.IsRepeat() {
-		// Base params must be {} (if present); union parser would accept repeat fields,
-		// so reject any non-zero repeat params for base types.
-		if paramsSet && (params.MaxCount != 0 || params.DailyMaxCount != nil || params.MaxDays != nil || params.InflightPolicy != "") {
-			return Spec{}, FieldErrorf("params", "base contract params must be empty")
+		if paramsSet && len(paramsSeen) > 0 {
+			return Spec{}, FieldErrorf("params."+paramsSeen[0], "not allowed for base contract")
 		}
 		params = Params{}
 	} else {
@@ -317,10 +317,12 @@ func parseSlippage(d *StrictDecoder, path string) (Slippage, error) {
 
 // parseParamsUnion parses fields valid for repeat contracts. Base empty params is
 // handled by the caller; unexpected fields are rejected with exact paths.
-func parseParamsUnion(d *StrictDecoder, path string) (Params, error) {
+func parseParamsUnion(d *StrictDecoder, path string) (Params, []string, error) {
 	var p Params
+	var seen []string
 	handlers := map[string]func(*StrictDecoder, string) error{
 		"max_count": func(d *StrictDecoder, fpath string) error {
+			seen = append(seen, "max_count")
 			v, err := d.Int64(fpath, 1, 1<<62)
 			if err != nil {
 				return err
@@ -329,6 +331,7 @@ func parseParamsUnion(d *StrictDecoder, path string) (Params, error) {
 			return nil
 		},
 		"daily_max_count": func(d *StrictDecoder, fpath string) error {
+			seen = append(seen, "daily_max_count")
 			v, err := d.Int64(fpath, 1, 1<<62)
 			if err != nil {
 				return err
@@ -337,6 +340,7 @@ func parseParamsUnion(d *StrictDecoder, path string) (Params, error) {
 			return nil
 		},
 		"max_days": func(d *StrictDecoder, fpath string) error {
+			seen = append(seen, "max_days")
 			v, err := d.Int64(fpath, 1, 1<<62)
 			if err != nil {
 				return err
@@ -345,6 +349,7 @@ func parseParamsUnion(d *StrictDecoder, path string) (Params, error) {
 			return nil
 		},
 		"inflight_policy": func(d *StrictDecoder, fpath string) error {
+			seen = append(seen, "inflight_policy")
 			v, err := d.String(fpath)
 			if err != nil {
 				return err
@@ -357,9 +362,9 @@ func parseParamsUnion(d *StrictDecoder, path string) (Params, error) {
 		},
 	}
 	if err := d.Object(path, nil, handlers); err != nil {
-		return Params{}, err
+		return Params{}, nil, err
 	}
-	return p, nil
+	return p, seen, nil
 }
 
 // ParseSignal strictly decodes a signal request.

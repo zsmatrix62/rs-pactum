@@ -191,16 +191,17 @@ type TradeQuery struct {
 }
 
 type RemoteOrder struct {
-	Ref           OrderRef
-	Symbol        Symbol
-	Side          Side
-	Qty           Qty
-	FilledQty     Qty
-	AvgPriceCents *PriceCents
-	Status        OrderStatus
-	RawStatus     string
-	RejectReason  string
-	OrderTime     time.Time
+	Ref             OrderRef
+	Symbol          Symbol
+	Side            Side
+	Qty             Qty
+	FilledQty       Qty
+	LimitPriceCents *PriceCents
+	AvgPriceCents   *PriceCents
+	Status          OrderStatus
+	RawStatus       string
+	RejectReason    string
+	OrderTime       time.Time
 }
 
 type OrderList struct {

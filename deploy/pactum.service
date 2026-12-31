@@ -1,6 +1,6 @@
 [Unit]
 Description=Pactum trading service
-After=network-online.target
+After=network-online.target mysql.service
 Wants=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=3
@@ -25,6 +25,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/run/pactum /var/lib/pactum
+TasksMax=4096
 LimitNOFILE=65536
 LimitCORE=0
 

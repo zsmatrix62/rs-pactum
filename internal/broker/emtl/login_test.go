@@ -303,7 +303,7 @@ func TestLoginLocalAuthFailure(t *testing.T) {
 	a := NewAdapter(Config{BaseURL: srv.URL, Captcha: FixedCodeSolver{Code: "AB12"}})
 	for _, cred := range []broker.Credential{
 		{},
-		{Username: "u", Password: "  "},
+		{Username: "u", Password: ""},
 		{Username: "bad name", Password: "p"},
 	} {
 		_, err := a.Login(context.Background(), broker.LoginRequest{Credential: cred, MaxAttempts: 1})

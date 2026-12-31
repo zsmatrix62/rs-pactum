@@ -1,10 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zsmatrix62/rs-pactum/internal/contract"
 )
@@ -21,38 +24,141 @@ type AuditInput struct {
 	At         time.Time
 }
 
-const maxAuditBytes = 16 * 1024
+const defaultMaxAuditBytes = 16 * 1024
 
-func truncateAudit(raw json.RawMessage) ([]byte, bool) {
-	if len(raw) <= maxAuditBytes {
-		if len(raw) == 0 {
-			return []byte("{}"), false
-		}
-		return raw, false
+func redactAudit(raw json.RawMessage) ([]byte, bool) {
+	if len(raw) == 0 {
+		return []byte("{}"), false
 	}
-	// Keep required keys and truncate large string values; preserve valid JSON.
-	// Parse only into RawMessage map (no any).
+	red, ok := redactJSONValue(raw, 0)
+	if !ok {
+		return []byte(`{"truncated":true,"note":"unparseable audit payload"}`), true
+	}
+	return red, false
+}
+
+func redactJSONValue(raw json.RawMessage, depth int) ([]byte, bool) {
+	if depth > 16 {
+		return []byte(`"[TRUNCATED]"`), true
+	}
+	trim := bytes.TrimSpace(raw)
+	if len(trim) == 0 {
+		return []byte("null"), true
+	}
+	switch trim[0] {
+	case '{':
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trim, &obj); err != nil {
+			return nil, false
+		}
+		out := make(map[string]json.RawMessage, len(obj))
+		for k, v := range obj {
+			if sensitiveAuditKey(k) {
+				out[k] = json.RawMessage(`"[REDACTED]"`)
+				continue
+			}
+			r, ok := redactJSONValue(v, depth+1)
+			if !ok {
+				return nil, false
+			}
+			out[k] = r
+		}
+		b, err := json.Marshal(out)
+		if err != nil {
+			return nil, false
+		}
+		return b, true
+	case '[':
+		var arr []json.RawMessage
+		if err := json.Unmarshal(trim, &arr); err != nil {
+			return nil, false
+		}
+		for i := range arr {
+			r, ok := redactJSONValue(arr[i], depth+1)
+			if !ok {
+				return nil, false
+			}
+			arr[i] = r
+		}
+		b, err := json.Marshal(arr)
+		if err != nil {
+			return nil, false
+		}
+		return b, true
+	default:
+		return trim, true
+	}
+}
+
+func sensitiveAuditKey(key string) bool {
+	n := strings.Map(func(r rune) rune {
+		if r == '_' || r == '-' {
+			return -1
+		}
+		return r
+	}, strings.ToLower(key))
+	switch n {
+	case "password", "passwd", "validatekey", "cookie", "setcookie", "apikey", "authorization",
+		"ciphertext", "token", "secret", "credential", "secretkey", "accesskey", "sessionid":
+		return true
+	}
+	return strings.Contains(n, "password") || strings.Contains(n, "cookie") || strings.Contains(n, "apikey") ||
+		strings.Contains(n, "authorization") || strings.Contains(n, "ciphertext") || strings.Contains(n, "validatekey") ||
+		strings.Contains(n, "token") || strings.Contains(n, "secret") || strings.Contains(n, "bearer") ||
+		strings.Contains(n, "credential") || strings.Contains(n, "session")
+}
+
+func truncateAudit(raw json.RawMessage, limit int) ([]byte, bool) {
+	if limit <= 0 {
+		limit = defaultMaxAuditBytes
+	}
+	red, redTruncated := redactAudit(raw)
+	if len(red) <= limit {
+		return red, redTruncated
+	}
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	if err := json.Unmarshal(red, &fields); err != nil {
 		return []byte(`{"truncated":true,"note":"payload too large"}`), true
 	}
 	required := []string{"reason_code", "reason", "symbol", "broker_status", "contract_id", "order_id", "account_key", "type_version", "signal_id"}
 	out := make(map[string]json.RawMessage, len(required)+2)
 	for _, k := range required {
-		if v, ok := fields[k]; ok && len(v) <= 1024 {
-			out[k] = v
+		if v, ok := fields[k]; ok {
+			out[k] = truncateAuditField(v, 1024)
 		}
 	}
 	out["truncated"] = []byte("true")
 	data, err := json.Marshal(out)
-	if err != nil || len(data) > maxAuditBytes {
+	if err != nil || len(data) > limit {
 		return []byte(`{"truncated":true}`), true
 	}
 	return data, true
 }
 
-func appendAuditTx(ctx context.Context, tx *sql.Tx, in AuditInput) error {
-	data, truncated := truncateAudit(in.Payload)
+func truncateAuditField(v json.RawMessage, maxBytes int) json.RawMessage {
+	if len(v) <= maxBytes {
+		return v
+	}
+	if len(v) > 0 && v[0] == '"' {
+		var s string
+		if err := json.Unmarshal(v, &s); err == nil {
+			if len(s) > maxBytes-2 {
+				s = s[:maxBytes-2]
+				for !utf8.ValidString(s) && len(s) > 0 {
+					s = s[:len(s)-1]
+				}
+			}
+			b, err := json.Marshal(s)
+			if err == nil {
+				return b
+			}
+		}
+	}
+	return json.RawMessage(`"[TRUNCATED]"`)
+}
+
+func (s *Store) appendAuditTx(ctx context.Context, tx *sql.Tx, in AuditInput) error {
+	data, truncated := truncateAudit(in.Payload, s.maxAuditBytes)
 	var caller, account, contractID, orderID, signalID sql.NullString
 	if in.CallerID != nil {
 		caller = sql.NullString{String: string(*in.CallerID), Valid: true}
@@ -75,7 +181,7 @@ func appendAuditTx(ctx context.Context, tx *sql.Tx, in AuditInput) error {
 }
 
 func (s *Store) AppendAudit(ctx context.Context, in AuditInput) error {
-	return s.withTx(ctx, func(tx *sql.Tx) error { return appendAuditTx(ctx, tx, in) })
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error { return s.appendAuditTx(ctx, tx, in) })
 }
 
 // AuditQuery returns audit rows for tests/diagnostics.

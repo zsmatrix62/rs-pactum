@@ -25,6 +25,10 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: vet
         run: go vet ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.1.6
       - name: mod verify
         run: go mod verify && go mod tidy -diff
       - name: build static
@@ -41,7 +45,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: unit tests (race, short)
-        run: go test -race -short -p 1 ./...
+        run: go test -race -short -count=1 -p 1 ./...
 
   mysql:
     runs-on: ubuntu-latest
@@ -68,7 +72,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: integration tests (real MySQL, race)
-        run: go test -race -p 1 -timeout 10m ./internal/store ./internal/engine ./internal/api ./internal/account
+        run: go test -race -count=1 -p 1 -timeout 10m ./internal/store ./internal/engine ./internal/api ./internal/account
       - name: migration dry-run
         run: |
           go build -o /tmp/pactum ./cmd/pactum
@@ -80,6 +84,8 @@ jobs:
           keys:
             encryption_file: /tmp/keys/master.keys
             fingerprint_file: /tmp/keys/fingerprint.keys
+            encryption_default_key_id: enc_v1
+            fingerprint_default_key_id: fp_v1
             fuyao_api_key_file: /tmp/keys/fuyao.key
           YAML
           chmod 600 /tmp/ci-config.yaml

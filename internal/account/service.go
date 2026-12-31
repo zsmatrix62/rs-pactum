@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,18 +38,39 @@ type coolingState struct {
 	until time.Time
 }
 
+type identFailState struct {
+	count   int
+	updated time.Time
+}
+
+type solverFailState struct {
+	count int
+	next  time.Time
+}
+
+type lockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+const (
+	accountMapCapacity = 10000
+	identFailTTL       = 24 * time.Hour
+)
+
 type Service struct {
-	st        *store.Store
-	encKeys   *Keyring
-	fpKeys    *Keyring
-	clk       clock.Clock
-	factory   Factory
-	limits    Limits
-	mu        sync.Mutex
-	entries   map[contract.AccountKey]*entry
-	locks     map[string]*sync.Mutex
-	cooling   map[string]coolingState
-	identFail map[string]int
+	st         *store.Store
+	encKeys    *Keyring
+	fpKeys     *Keyring
+	clk        clock.Clock
+	factory    Factory
+	limits     Limits
+	mu         sync.Mutex
+	entries    map[contract.AccountKey]*entry
+	locks      map[string]*lockEntry
+	cooling    map[string]coolingState
+	identFail  map[string]identFailState
+	solverFail map[string]solverFailState
 }
 
 func NewService(st *store.Store, enc, fp *Keyring, clk clock.Clock, factory Factory, limits Limits) *Service {
@@ -68,19 +90,29 @@ func NewService(st *store.Store, enc, fp *Keyring, clk clock.Clock, factory Fact
 		limits.CooldownMax = 15 * time.Minute
 	}
 	return &Service{st: st, encKeys: enc, fpKeys: fp, clk: clk, factory: factory, limits: limits,
-		entries: map[contract.AccountKey]*entry{}, locks: map[string]*sync.Mutex{}, cooling: map[string]coolingState{}, identFail: map[string]int{}}
+		entries: map[contract.AccountKey]*entry{}, locks: map[string]*lockEntry{}, cooling: map[string]coolingState{},
+		identFail: map[string]identFailState{}, solverFail: map[string]solverFailState{}}
 }
 
 func (s *Service) lockFor(key string) func() {
 	s.mu.Lock()
-	m, ok := s.locks[key]
+	le, ok := s.locks[key]
 	if !ok {
-		m = &sync.Mutex{}
-		s.locks[key] = m
+		le = &lockEntry{}
+		s.locks[key] = le
 	}
+	le.refs++
 	s.mu.Unlock()
-	m.Lock()
-	return m.Unlock
+	le.mu.Lock()
+	return func() {
+		le.mu.Unlock()
+		s.mu.Lock()
+		le.refs--
+		if le.refs == 0 && s.locks[key] == le {
+			delete(s.locks, key)
+		}
+		s.mu.Unlock()
+	}
 }
 
 func (s *Service) entryFor(key contract.AccountKey) *entry {
@@ -101,6 +133,9 @@ func (s *Service) LoadAccounts(ctx context.Context) ([]store.AccountRow, error) 
 		return nil, err
 	}
 	for _, row := range rows {
+		if !s.fpKeys.Has(row.IdentityFingerprintKeyID) {
+			return nil, fmt.Errorf("account %s references missing fingerprint key %q", row.AccountKey, row.IdentityFingerprintKeyID)
+		}
 		e := &entry{row: row, state: broker.SessionState{Status: broker.SessionOffline}}
 		if row.LoginLockedAt != nil {
 			e.state.OfflineReason = broker.OfflineAuthFailed
@@ -111,8 +146,13 @@ func (s *Service) LoadAccounts(ctx context.Context) ([]store.AccountRow, error) 
 }
 
 func (s *Service) GetAccountRow(ctx context.Context, callerID contract.CallerID, key contract.AccountKey) (store.AccountRow, error) {
-	if e := s.entryFor(key); e != nil && e.row.CallerID == callerID {
-		return e.row, nil
+	if e := s.entryFor(key); e != nil {
+		e.mu.Lock()
+		row := e.row
+		e.mu.Unlock()
+		if row.CallerID == callerID {
+			return row, nil
+		}
 	}
 	return s.st.GetAccount(ctx, callerID, key)
 }
@@ -157,6 +197,8 @@ func validateCredential(brokerType contract.BrokerType, cred broker.Credential) 
 
 // CreateOrReopen logs in and atomically creates/reopens an account.
 func (s *Service) CreateOrReopen(ctx context.Context, callerID contract.CallerID, brokerType contract.BrokerType, clientAccountID string, cred broker.Credential, now time.Time) (store.AccountRow, bool, error) {
+	cred.Username = strings.TrimSpace(cred.Username)
+	cred.APIKey = strings.TrimSpace(cred.APIKey)
 	if err := validateCredential(brokerType, cred); err != nil {
 		return store.AccountRow{}, false, err
 	}
@@ -176,14 +218,15 @@ func (s *Service) CreateOrReopen(ctx context.Context, callerID contract.CallerID
 	} else if !errors.Is(aerr, store.ErrNotFound) {
 		return store.AccountRow{}, false, aerr
 	}
-	lockKey := "new:" + string(brokerType) + ":" + fpHex(s.fpKeys, brokerType, identity)
+	newLockKey := "new:" + string(brokerType) + ":" + fpHex(s.fpKeys, brokerType, identity)
+	lockKey := newLockKey
 	if found {
 		lockKey = "acct:" + string(existing.AccountKey)
 	}
 	unlock := s.lockFor(lockKey)
-	defer unlock()
-
-	// Re-check after acquiring identity/account lock.
+	defer func() { unlock() }()
+	// Re-check after acquiring identity/account lock; switch to the account lock if
+	// another request created the row while we waited on the identity lock.
 	existing2, found2, err := s.lookupByIdentity(ctx, brokerType, identity)
 	if err != nil {
 		return store.AccountRow{}, false, err
@@ -191,6 +234,18 @@ func (s *Service) CreateOrReopen(ctx context.Context, callerID contract.CallerID
 	if found2 {
 		if existing2.CallerID != callerID {
 			return store.AccountRow{}, false, store.ErrAccountConflict
+		}
+		if lockKey != "acct:"+string(existing2.AccountKey) {
+			unlock()
+			lockKey = "acct:" + string(existing2.AccountKey)
+			unlock = s.lockFor(lockKey)
+			existing2, found2, err = s.lookupByIdentity(ctx, brokerType, identity)
+			if err != nil {
+				return store.AccountRow{}, false, err
+			}
+			if !found2 || existing2.CallerID != callerID {
+				return store.AccountRow{}, false, store.ErrAccountConflict
+			}
 		}
 		existing, found = existing2, true
 	} else {
@@ -206,6 +261,9 @@ func (s *Service) CreateOrReopen(ctx context.Context, callerID contract.CallerID
 		if until, ok := s.coolingUntil(budgetKey, now); ok {
 			return store.AccountRow{}, false, &RateLimitError{RetryAfter: until.Sub(now)}
 		}
+	}
+	if _, ok := s.solverBackoffUntil(budgetKey, now); ok {
+		return store.AccountRow{}, false, &RateLimitError{RetryAfter: s.limits.CooldownBase}
 	}
 	maxAttempts := s.limits.LoginFailThreshold
 	if maxAttempts > 8 {
@@ -297,8 +355,32 @@ func (s *Service) coolingUntil(key string, now time.Time) (time.Time, bool) {
 
 func (s *Service) setCooling(key string, until time.Time) {
 	s.mu.Lock()
+	if len(s.cooling) >= accountMapCapacity {
+		s.pruneCoolingLocked(time.Time{})
+	}
+	if len(s.cooling) >= accountMapCapacity {
+		var oldestKey string
+		var oldest time.Time
+		for k, v := range s.cooling {
+			if oldestKey == "" || v.until.Before(oldest) {
+				oldestKey, oldest = k, v.until
+			}
+		}
+		delete(s.cooling, oldestKey)
+	}
 	s.cooling[key] = coolingState{until: until}
 	s.mu.Unlock()
+}
+
+func (s *Service) pruneCoolingLocked(now time.Time) {
+	if now.IsZero() {
+		now = s.clk.Now().UTC()
+	}
+	for k, v := range s.cooling {
+		if !now.Before(v.until) {
+			delete(s.cooling, k)
+		}
+	}
 }
 
 func (s *Service) clearCooling(key string) {
@@ -307,9 +389,98 @@ func (s *Service) clearCooling(key string) {
 	s.mu.Unlock()
 }
 
+func (s *Service) bumpIdentityFail(key string, delta int, now time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneIdentityFailLocked(now)
+	st := s.identFail[key]
+	st.count += delta
+	st.updated = now
+	s.identFail[key] = st
+	if len(s.identFail) > accountMapCapacity {
+		s.evictOldestIdentityLocked()
+	}
+	return st.count
+}
+
+func (s *Service) pruneIdentityFailLocked(now time.Time) {
+	for k, v := range s.identFail {
+		if now.Sub(v.updated) > identFailTTL {
+			delete(s.identFail, k)
+		}
+	}
+}
+
+func (s *Service) evictOldestIdentityLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for k, v := range s.identFail {
+		if oldestKey == "" || v.updated.Before(oldest) {
+			oldestKey, oldest = k, v.updated
+		}
+	}
+	if oldestKey != "" {
+		delete(s.identFail, oldestKey)
+	}
+}
+
 func (s *Service) clearIdentityFail(key string) {
 	s.mu.Lock()
 	delete(s.identFail, key)
+	delete(s.solverFail, key)
+	s.mu.Unlock()
+}
+
+func (s *Service) solverBackoffUntil(key string, now time.Time) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.solverFail[key]
+	if !ok {
+		return time.Time{}, false
+	}
+	if !now.Before(st.next) {
+		return time.Time{}, false
+	}
+	return st.next, true
+}
+
+func (s *Service) noteSolverFailure(key string, now time.Time) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.solverFail) >= accountMapCapacity {
+		for k, st := range s.solverFail {
+			if !now.Before(st.next) {
+				delete(s.solverFail, k)
+			}
+		}
+		if len(s.solverFail) >= accountMapCapacity {
+			var oldestKey string
+			var oldest time.Time
+			for k, st := range s.solverFail {
+				if oldestKey == "" || st.next.Before(oldest) {
+					oldestKey, oldest = k, st.next
+				}
+			}
+			delete(s.solverFail, oldestKey)
+		}
+	}
+	st := s.solverFail[key]
+	st.count++
+	d := s.limits.CooldownBase
+	for i := 1; i < st.count && d < s.limits.CooldownMax; i++ {
+		d *= 2
+	}
+	if d > s.limits.CooldownMax {
+		d = s.limits.CooldownMax
+	}
+	st.next = now.Add(d)
+	s.solverFail[key] = st
+	return st.next
+}
+
+func (s *Service) clearSolverFailure(key string) {
+	s.mu.Lock()
+	delete(s.solverFail, key)
 	s.mu.Unlock()
 }
 
@@ -352,13 +523,13 @@ func (s *Service) handleLoginError(ctx context.Context, budgetKey string, existi
 		}
 		var total uint64
 		var locked bool
+		var persistErr error
 		if found {
-			locked, total, _ = s.st.RecordLoginFailure(ctx, existing.AccountKey, attempts, uint64(s.limits.LoginHardLimit), now)
+			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			locked, total, persistErr = s.st.RecordLoginFailure(pctx, existing.AccountKey, attempts, uint64(s.limits.LoginHardLimit), now)
+			cancel()
 		} else {
-			s.mu.Lock()
-			s.identFail[budgetKey] += attempts
-			total = uint64(s.identFail[budgetKey])
-			s.mu.Unlock()
+			total = uint64(s.bumpIdentityFail(budgetKey, attempts, now))
 		}
 		if d := s.cooldownFor(int(total)); d > 0 {
 			s.setCooling(budgetKey, now.Add(d))
@@ -368,30 +539,44 @@ func (s *Service) handleLoginError(ctx context.Context, budgetKey string, existi
 			locked = true
 		}
 		if e != nil {
-			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed}
+			until := now.Add(s.limits.CooldownBase)
+			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed, NextRetryAt: &until}
 		}
 		_ = auto
+		if persistErr != nil {
+			s.setCooling(budgetKey, now.Add(s.limits.CooldownBase))
+			return &BrokerUnavailableError{Reason: "login_budget_store", Err: persistErr}
+		}
 		return &LoginFailedError{Attempts: attempts, Locked: locked, Cause: loginErr}
 	case broker.ErrCaptchaUnavailable:
 		locked := false
-		if found {
-			if attempts > 0 {
-				var total uint64
-				locked, total, _ = s.st.RecordLoginFailure(ctx, existing.AccountKey, attempts, uint64(s.limits.LoginHardLimit), now)
-				if d := s.cooldownFor(int(total)); d > 0 {
-					s.setCooling(budgetKey, now.Add(d))
+		if found && attempts > 0 {
+			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			var total uint64
+			var perr error
+			locked, total, perr = s.st.RecordLoginFailure(pctx, existing.AccountKey, attempts, uint64(s.limits.LoginHardLimit), now)
+			cancel()
+			if perr != nil {
+				s.setCooling(budgetKey, now.Add(s.limits.CooldownBase))
+				if e != nil {
+					until := now.Add(s.limits.CooldownBase)
+					e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineSolverUnavailable, NextRetryAt: &until}
 				}
+				return &BrokerUnavailableError{Reason: "solver_unavailable", Err: perr}
 			}
-		}
-		if e != nil {
-			reason := broker.OfflineSolverUnavailable
-			if locked {
-				reason = broker.OfflineAuthFailed
+			if d := s.cooldownFor(int(total)); d > 0 {
+				s.setCooling(budgetKey, now.Add(d))
 			}
-			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: reason}
 		}
 		if locked {
+			if e != nil {
+				e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed}
+			}
 			return &LoginFailedError{Attempts: attempts, Locked: true, Cause: loginErr}
+		}
+		until := s.noteSolverFailure(budgetKey, now)
+		if e != nil {
+			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineSolverUnavailable, NextRetryAt: &until}
 		}
 		return &BrokerUnavailableError{Reason: "solver_unavailable", Err: loginErr}
 	case broker.ErrInvalidInput:
@@ -445,6 +630,8 @@ func maxAttemptsAuto(failed uint64, threshold, hardLimit int) int {
 
 // AutoLogin tries to log in an existing account. It is used by startup/recovery and lazy offline recovery.
 func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broker.SessionState, error) {
+	unlock := s.lockFor("acct:" + string(key))
+	defer unlock()
 	e := s.entryFor(key)
 	if e == nil {
 		row, err := s.st.GetAccountByKey(ctx, key)
@@ -454,8 +641,6 @@ func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broke
 		e = &entry{row: row, state: broker.SessionState{Status: broker.SessionOffline}}
 		s.putEntry(e)
 	}
-	unlock := s.lockFor("acct:" + string(key))
-	defer unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.state.Status == broker.SessionOnline && e.broker != nil {
@@ -476,6 +661,10 @@ func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broke
 		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed, NextRetryAt: &until}
 		return e.state, &AccountOfflineError{Reason: broker.OfflineAuthFailed, NextRetryAt: &until}
 	}
+	if until, ok := s.solverBackoffUntil(budgetKey, now); ok {
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineSolverUnavailable, NextRetryAt: &until}
+		return e.state, &AccountOfflineError{Reason: broker.OfflineSolverUnavailable, NextRetryAt: &until}
+	}
 	maxAttempts := maxAttemptsAuto(row.LoginFailedAttempts, s.limits.LoginFailThreshold, s.limits.LoginHardLimit)
 	if maxAttempts <= 0 {
 		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed}
@@ -483,8 +672,13 @@ func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broke
 	}
 	sec, err := s.st.GetAccountSecret(ctx, key)
 	if err != nil {
-		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineDecryptFailed}
-		return e.state, &AccountOfflineError{Reason: broker.OfflineDecryptFailed}
+		if errors.Is(err, store.ErrNotFound) {
+			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineDecryptFailed}
+			return e.state, &AccountOfflineError{Reason: broker.OfflineDecryptFailed}
+		}
+		until := now.Add(s.limits.CooldownBase)
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineNetwork, NextRetryAt: &until}
+		return e.state, &BrokerUnavailableError{Reason: "account_secret_store", Err: err}
 	}
 	cred, err := DecryptSecret(s.encKeys, row.BrokerType, key, sec.Ciphertext, sec.KeyID)
 	if err != nil {
@@ -506,9 +700,12 @@ func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broke
 		return e.state, herr
 	}
 	if row.LoginFailedAttempts > 0 || row.LoginLockedAt != nil {
-		_ = s.st.ResetLoginFailure(ctx, key, now)
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_ = s.st.ResetLoginFailure(rctx, key, now)
+		rcancel()
 	}
 	s.clearCooling(budgetKey)
+	s.clearSolverFailure(budgetKey)
 	e.broker = cand
 	e.state = broker.SessionState{Status: broker.SessionOnline}
 	e.row.LoginFailedAttempts = 0
@@ -518,6 +715,8 @@ func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broke
 
 // WithBroker executes fn under the account lock, ensuring an online broker and single retry on SessionExpired.
 func (s *Service) WithBroker(ctx context.Context, key contract.AccountKey, fn func(broker.Broker) error) error {
+	unlock := s.lockFor("acct:" + string(key))
+	defer unlock()
 	e := s.entryFor(key)
 	if e == nil {
 		row, err := s.st.GetAccountByKey(ctx, key)
@@ -561,14 +760,21 @@ func (s *Service) WithBroker(ctx context.Context, key contract.AccountKey, fn fu
 			}
 			return nil
 		case broker.ErrAuthFailed:
+			e.broker = nil
 			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed}
-			_, _, _ = s.st.RecordLoginFailure(ctx, key, s.limits.LoginHardLimit, uint64(s.limits.LoginHardLimit), now)
+			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_, _, rerr := s.st.RecordLoginFailure(pctx, key, s.limits.LoginHardLimit, uint64(s.limits.LoginHardLimit), now)
+			cancel()
+			if rerr != nil {
+				s.setCooling("acct:"+string(key), now.Add(s.limits.CooldownBase))
+			}
 		case broker.ErrRateLimited:
 			ra := be.RetryAfter
 			if ra <= 0 {
 				ra = time.Second
 			}
 			t := now.Add(ra)
+			s.setCooling("acct:"+string(key), t)
 			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineRateLimited, NextRetryAt: &t}
 			// For read-only queries keep session? docs says account sets offline/rate_limited.
 			e.broker = nil
@@ -594,6 +800,10 @@ func (s *Service) loginEntryLocked(ctx context.Context, e *entry, now time.Time)
 		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed, NextRetryAt: &until}
 		return &AccountOfflineError{Reason: broker.OfflineAuthFailed, NextRetryAt: &until}
 	}
+	if until, ok := s.solverBackoffUntil(budgetKey, now); ok {
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineSolverUnavailable, NextRetryAt: &until}
+		return &AccountOfflineError{Reason: broker.OfflineSolverUnavailable, NextRetryAt: &until}
+	}
 	maxAttempts := maxAttemptsAuto(row.LoginFailedAttempts, s.limits.LoginFailThreshold, s.limits.LoginHardLimit)
 	if maxAttempts <= 0 {
 		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed}
@@ -601,8 +811,13 @@ func (s *Service) loginEntryLocked(ctx context.Context, e *entry, now time.Time)
 	}
 	sec, err := s.st.GetAccountSecret(ctx, key)
 	if err != nil {
-		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineDecryptFailed}
-		return &AccountOfflineError{Reason: broker.OfflineDecryptFailed}
+		if errors.Is(err, store.ErrNotFound) {
+			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineDecryptFailed}
+			return &AccountOfflineError{Reason: broker.OfflineDecryptFailed}
+		}
+		until := now.Add(s.limits.CooldownBase)
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineNetwork, NextRetryAt: &until}
+		return &BrokerUnavailableError{Reason: "account_secret_store", Err: err}
 	}
 	cred, err := DecryptSecret(s.encKeys, row.BrokerType, key, sec.Ciphertext, sec.KeyID)
 	if err != nil {
@@ -623,9 +838,12 @@ func (s *Service) loginEntryLocked(ctx context.Context, e *entry, now time.Time)
 		return herr
 	}
 	if row.LoginFailedAttempts > 0 || row.LoginLockedAt != nil {
-		_ = s.st.ResetLoginFailure(ctx, key, now)
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_ = s.st.ResetLoginFailure(rctx, key, now)
+		rcancel()
 	}
 	s.clearCooling(budgetKey)
+	s.clearSolverFailure(budgetKey)
 	e.broker = cand
 	e.state = broker.SessionState{Status: broker.SessionOnline}
 	e.row.LoginFailedAttempts = 0

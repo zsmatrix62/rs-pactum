@@ -27,6 +27,30 @@ func (e *Engine) ScanOnce(ctx context.Context) {
 			e.log.Warn("reclaim stuck pending submit failed", "error", err, "order_id", o.OrderID)
 		}
 	}
+	started, serr := e.st.ListStartedPendingSubmits(ctx, now.Add(-e.cfg.SubmitTimeout.D()))
+	if serr != nil {
+		e.log.Error("list started pending submits failed", "error", serr)
+	}
+	for _, o := range started {
+		o := o
+		err := e.acct.WithBroker(ctx, o.AccountKey, func(b broker.Broker) error {
+			fresh, ferr := e.st.GetOrder(ctx, o.OrderID)
+			if ferr != nil {
+				return ferr
+			}
+			if fresh.Status != contract.OrderPendingSubmit || fresh.SubmitStartedAt == nil {
+				return nil
+			}
+			bound, berr := e.st.BoundBrokerOrderIDs(ctx, o.AccountKey)
+			if berr != nil {
+				return berr
+			}
+			return e.reconcileUnboundOrder(ctx, b, fresh, bound, now)
+		})
+		if err != nil {
+			e.log.Warn("reconcile started pending submit failed", "error", err, "order_id", o.OrderID)
+		}
+	}
 	// Contract expiry (skip when unknown orders exist).
 	due, err := e.st.ListContractsDue(ctx, now)
 	if err != nil {
@@ -40,6 +64,10 @@ func (e *Engine) ScanOnce(ctx context.Context) {
 		_ = e.acct.WithBroker(ctx, c.Spec.AccountKey, func(b broker.Broker) error {
 			_, _, _, unknown, _, err := e.st.ContractCounts(ctx, c.ContractID, today)
 			if err != nil || unknown > 0 {
+				return nil
+			}
+			unresolved, uerr := e.st.ContractHasStartedPendingSubmit(ctx, c.ContractID)
+			if uerr != nil || unresolved {
 				return nil
 			}
 			updated, err := e.st.ControlContract(ctx, c.CallerID, c.ContractID, now, func(cur contract.Contract, unknown int64) (store.ControlDecision, error) {
@@ -84,6 +112,10 @@ func (e *Engine) ScanOnce(ctx context.Context) {
 		_ = e.acct.WithBroker(ctx, c.Spec.AccountKey, func(b broker.Broker) error {
 			_, _, _, unknown, _, err := e.st.ContractCounts(ctx, c.ContractID, today)
 			if err != nil || unknown > 0 {
+				return nil
+			}
+			unresolved, uerr := e.st.ContractHasStartedPendingSubmit(ctx, c.ContractID)
+			if uerr != nil || unresolved {
 				return nil
 			}
 			_, err = e.st.ControlContract(ctx, c.CallerID, c.ContractID, now, func(cur contract.Contract, unk int64) (store.ControlDecision, error) {

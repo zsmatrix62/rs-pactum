@@ -106,7 +106,6 @@ func (rl *RateLimiter) pruneLocked(now time.Time) {
 	}
 }
 
-type requestIDKey struct{}
 type callerIDKey struct{}
 type trustedProxyConfig struct {
 	nets []*net.IPNet
@@ -173,8 +172,8 @@ func randomRequestID() string {
 }
 
 func requestIDFrom(ctx context.Context) string {
-	if v, ok := ctx.Value(requestIDKey{}).(string); ok {
-		return v
+	if info, ok := ctx.Value(reqInfoKey{}).(*reqInfo); ok && info != nil {
+		return info.id
 	}
 	return ""
 }
