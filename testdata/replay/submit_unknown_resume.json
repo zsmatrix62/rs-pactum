@@ -1,15 +1,17 @@
 {
   "schema_version": 1,
   "scenario_id": "submit_unknown_resume",
-  "kind": "submit_unknown_resume",
-  "contract": {
-    "client_contract_id": "replay-submit-unknown-resume",
-    "type": "buy",
-    "symbol": "600519.SH",
-    "quantity": {"unit": "shares", "value": 100},
-    "valid_until": "2026-12-31T15:00:00+08:00",
-    "price": {"mode": "limit", "limit_price": 1650.00}
-  },
-  "signal": {"signal_id": "replay-sig-unknown-resume", "kind": "buy"},
-  "expect": {"signal_result": "accepted", "contract_status": "completed", "order_status": "submitted"}
+  "steps": [
+    {"kind": "create_account"},
+    {"kind": "broker_script", "method": "snapshot", "cash_cents": 100000000},
+    {"kind": "broker_script", "method": "orders", "complete": true},
+    {"kind": "broker_script", "method": "submit", "error_kind": "transport", "maybe_sent": true},
+    {"kind": "create_contract", "client_contract_id": "replay-submit-unknown-resume", "type": "buy"},
+    {"kind": "signal", "signal_id": "replay-sig-unknown-resume"},
+    {"kind": "broker_script", "method": "orders", "complete": true, "orders": [{"ref": {"id": "20261231_claim_1", "short_id": "claim_1", "date": "20261231", "symbol": "600519.SH"}, "symbol": "600519.SH", "side": "buy", "qty": 100, "filled_qty": 0, "limit_price_cents": 165000, "status": "submitted", "raw_status": "reported"}]},
+    {"kind": "resume", "client_contract_id": "replay-submit-unknown-resume"},
+    {"kind": "assert", "invariant": "contract_status", "client_contract_id": "replay-submit-unknown-resume", "status": "completed"},
+    {"kind": "assert", "invariant": "order_status", "client_contract_id": "replay-submit-unknown-resume", "status": "submitted"},
+    {"kind": "assert", "invariant": "submit_calls_exactly_once"}
+  ]
 }

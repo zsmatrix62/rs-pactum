@@ -48,15 +48,33 @@ jobs:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     environment: pactum-e2e
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: pactum_e2e
+          MYSQL_USER: pactum
+          MYSQL_PASSWORD: pactum
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -upactum -ppactum"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      PACTUM_TEST_MYSQL_DSN: "pactum:pactum@tcp(127.0.0.1:3306)/pactum_e2e?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4"
+      PACTUM_TEST_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+      - name: miaoxiang full-flow API e2e (stubbed broker, real MySQL/handlers)
+        run: go test -count=1 -tags integration -timeout 5m ./test/e2e -run '^TestMiaoxiangFullFlowAPIServer$'
       - name: real miaoxiang read-only e2e
         env:
           PACTUM_MIAOXIANG_API_KEY: ${{ secrets.PACTUM_MIAOXIANG_API_KEY }}
           PACTUM_MIAOXIANG_BASE_URL: ${{ secrets.PACTUM_MIAOXIANG_BASE_URL }}
           PACTUM_TEST_REQUIRE_E2E: "1"
-        run: go test -count=1 -tags integration -timeout 5m ./test/e2e
+        run: go test -count=1 -tags integration -timeout 5m ./test/e2e -run '^TestMiaoxiangReadOnlyLogin$'

@@ -30,6 +30,7 @@ func (e *Engine) rejectSignal(ctx context.Context, callerID contract.CallerID, c
 
 // SendSignal processes a signal synchronously under the account lock (validation -> accept -> submit).
 func (e *Engine) SendSignal(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID, input contract.SignalInput) (store.SignalRow, error) {
+	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
 	tradeDate := market.BeijingDate(now)
 	c0, err := e.st.GetContract(ctx, callerID, contractID)
@@ -329,6 +330,7 @@ func (e *Engine) submitOrderLocked(ctx context.Context, b broker.Broker, c contr
 	if !changed {
 		return nil
 	}
+	e.callHook(func(h *hooks) func() { return h.AfterSubmitStartedBeforeBrokerCall })
 	submitCtx, submitCancel := context.WithTimeout(e.rootContext(), e.cfg.SubmitTimeout.D())
 	defer submitCancel()
 	side := broker.SideBuy
@@ -353,6 +355,9 @@ func (e *Engine) submitOrderLocked(ctx context.Context, b broker.Broker, c contr
 			return errors.New("re-authentication returned no broker session")
 		}
 		result, err = nb.Submit(submitCtx, req)
+	}
+	if err == nil && result.Outcome == broker.SubmitAccepted {
+		e.callHook(func(h *hooks) func() { return h.AfterBrokerAcceptBeforeResultCommit })
 	}
 	obs := store.SubmitObservation{OrderID: o.OrderID, Now: e.clk.Now().UTC()}
 	if err != nil {
@@ -446,7 +451,11 @@ func (e *Engine) submitOrderLocked(ctx context.Context, b broker.Broker, c contr
 	}
 	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer finishCancel()
-	return e.st.FinishSubmit(finishCtx, obs)
+	if err := e.st.FinishSubmit(finishCtx, obs); err != nil {
+		return err
+	}
+	e.callHook(func(h *hooks) func() { return h.AfterSubmitResultCommitBeforeResponse })
+	return nil
 }
 
 func auditJSON[T any](v T) json.RawMessage {
@@ -475,6 +484,7 @@ func normalizeDate(s string) string {
 
 // DequeueOnce attempts to process the queue head for a contract (called on triggers/scan).
 func (e *Engine) DequeueOnce(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID) {
+	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
 	tradeDate := market.BeijingDate(now)
 	c0, err := e.st.GetContract(ctx, callerID, contractID)

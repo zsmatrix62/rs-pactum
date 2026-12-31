@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "scenario_id": "crash_submit_after_commit",
+  "steps": [
+    {"kind": "create_account"},
+    {"kind": "broker_script", "method": "snapshot", "cash_cents": 100000000},
+    {"kind": "broker_script", "method": "orders", "complete": true},
+    {"kind": "broker_script", "method": "submit", "outcome": "accepted", "ref": {"id": "20261231_crash_c_1", "short_id": "crash_c_1", "date": "20261231"}},
+    {"kind": "create_contract", "client_contract_id": "replay-crash-after-commit"},
+    {"kind": "signal", "signal_id": "replay-sig-after-commit"},
+    {"kind": "crash", "at": "AfterSubmitResultCommitBeforeResponse"},
+    {"kind": "broker_script", "method": "orders", "complete": true, "orders": [{"ref": {"id": "20261231_crash_c_1", "short_id": "crash_c_1", "date": "20261231", "symbol": "600519.SH"}, "symbol": "600519.SH", "side": "buy", "qty": 100, "filled_qty": 0, "limit_price_cents": 165000, "status": "submitted", "raw_status": "reported"}]},
+    {"kind": "restart"},
+    {"kind": "assert", "invariant": "submit_calls_exactly_once"},
+    {"kind": "assert", "invariant": "contract_status", "client_contract_id": "replay-crash-after-commit", "status": "completed"},
+    {"kind": "assert", "invariant": "order_status", "client_contract_id": "replay-crash-after-commit", "status": "submitted"},
+    {"kind": "assert", "invariant": "order_broker_id_unique"}
+  ]
+}

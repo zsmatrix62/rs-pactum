@@ -12,6 +12,7 @@ import (
 
 // ScanOnce runs periodic maintenance: expired queues, stuck pending submits, expiry, max_days, and queue dispatch.
 func (e *Engine) ScanOnce(ctx context.Context) {
+	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
 	today := market.BeijingDate(now)
 	if _, err := e.st.DropExpiredQueued(ctx, now, 100); err != nil {

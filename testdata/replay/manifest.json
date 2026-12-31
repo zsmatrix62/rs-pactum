@@ -1,10 +1,145 @@
 {
   "schema_version": 1,
   "scenarios": [
-    {"id": "basic_buy", "priority": "P0", "file": "basic_buy.json", "refs": ["REQ-ENGINE-STATE", "REQ-API"]},
-    {"id": "submit_unknown", "priority": "P0", "file": "submit_unknown.json", "refs": ["REQ-ENGINE-STATE", "REQ-BROKER-EMTL"]},
-    {"id": "submit_unknown_resume", "priority": "P0", "file": "submit_unknown_resume.json", "refs": ["REQ-ENGINE-STATE", "REQ-API"]},
-    {"id": "session_boundary_reject", "priority": "P0", "file": "session_boundary_reject.json", "refs": ["REQ-PRICING", "REQ-ENGINE-STATE"]},
-    {"id": "cancel_after_timeout", "priority": "P0", "file": "cancel_after_timeout.json", "refs": ["REQ-ENGINE-STATE", "REQ-BROKER-EMTL"]}
+    {
+      "id": "basic_buy",
+      "priority": "P0",
+      "file": "basic_buy.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-API"
+      ]
+    },
+    {
+      "id": "submit_unknown",
+      "priority": "P0",
+      "file": "submit_unknown.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-BROKER-EMTL"
+      ]
+    },
+    {
+      "id": "submit_unknown_resume",
+      "priority": "P0",
+      "file": "submit_unknown_resume.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-API"
+      ]
+    },
+    {
+      "id": "session_boundary_reject",
+      "priority": "P0",
+      "file": "session_boundary_reject.json",
+      "refs": [
+        "REQ-PRICING",
+        "REQ-ENGINE-STATE"
+      ]
+    },
+    {
+      "id": "cancel_after_timeout",
+      "priority": "P0",
+      "file": "cancel_after_timeout.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-BROKER-EMTL"
+      ]
+    },
+    {
+      "id": "crash_create_contract_rollback",
+      "priority": "P0",
+      "file": "crash_create_contract_rollback.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-STORE"
+      ]
+    },
+    {
+      "id": "crash_signal_after_commit",
+      "priority": "P0",
+      "file": "crash_signal_after_commit.json",
+      "refs": [
+        "REQ-ENGINE-STATE"
+      ]
+    },
+    {
+      "id": "crash_submit_before_broker_call",
+      "priority": "P0",
+      "file": "crash_submit_before_broker_call.json",
+      "refs": [
+        "REQ-ENGINE-STATE"
+      ]
+    },
+    {
+      "id": "crash_after_broker_accept",
+      "priority": "P0",
+      "file": "crash_after_broker_accept.json",
+      "refs": [
+        "REQ-ENGINE-STATE"
+      ]
+    },
+    {
+      "id": "crash_submit_after_commit",
+      "priority": "P0",
+      "file": "crash_submit_after_commit.json",
+      "refs": [
+        "REQ-ENGINE-STATE"
+      ]
+    },
+    {
+      "id": "crash_fill_before_commit",
+      "priority": "P0",
+      "file": "crash_fill_before_commit.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-STORE"
+      ]
+    },
+    {
+      "id": "crash_fill_after_commit",
+      "priority": "P0",
+      "file": "crash_fill_after_commit.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-STORE"
+      ]
+    },
+    {
+      "id": "crash_before_terminal_release",
+      "priority": "P0",
+      "file": "crash_before_terminal_release.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-STORE"
+      ]
+    },
+    {
+      "id": "crash_after_terminal_release",
+      "priority": "P0",
+      "file": "crash_after_terminal_release.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-STORE"
+      ]
+    },
+    {
+      "id": "crash_after_contract_commit",
+      "priority": "P0",
+      "file": "crash_after_contract_commit.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-STORE"
+      ]
+    },
+    {
+      "id": "crash_before_signal_commit",
+      "priority": "P0",
+      "file": "crash_before_signal_commit.json",
+      "refs": [
+        "REQ-ENGINE-STATE",
+        "REQ-STORE"
+      ]
+    }
   ]
 }

@@ -3,6 +3,7 @@ mode: prod
 db:
   dsn: "user:password@tcp(mysql-host:3306)/pactum?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4&tls=true"
   migrate_dsn: "migrate_user:password@tcp(mysql-host:3306)/pactum?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4&tls=true"
+  allow_plaintext_remote: false
   tx_timeout: 10s
   pool:
     max_open: 20

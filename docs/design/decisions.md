@@ -105,7 +105,8 @@
 
 ## 实现审查取舍（第 1-2 轮）
 
-- **共享 MySQL TLS**：按用户要求复用 `redshift-z` 的共享 MySQL 账号；该实例当前未开启服务端 TLS（连接测试返回 server does not support TLS），若在配置层强制 `tls=true` 项目将无法启动。默认保留 DSN 严格参数校验（`parseTime=true&loc=UTC&clientFoundRows=true`、禁用多语句），并拒绝 `skip-verify`/`false`/`preferred`；待基础设施启用 TLS 后应在 `db.dsn`/`db.migrate_dsn` 添加 `tls=true`，同时在部署文档中把“跨主机强制 TLS”作为上线门禁审计项。
+- **共享 MySQL TLS**：按用户要求复用 `redshift-z` 的共享 MySQL 账号；该实例当前未开启服务端 TLS（连接测试返回 server does not support TLS）。实现默认对跨主机非 TLS DSN fail-closed `配置校验失败`；仅当显式设置 `db.allow_plaintext_remote: true`（本地共享库配置使用该审计开关）才允许。始终拒绝 `skip-verify`/`false`/`preferred`，保留 DSN 严格参数校验（`parseTime=true&loc=UTC&clientFoundRows=true`、禁用多语句）；待基础设施启用 TLS 后应移除开关并在 `db.dsn`/`db.migrate_dsn` 添加 `tls=true`。
 - **测试数据库隔离**：测试复用共享实例的同一库并串行（`-p 1`），每个测试动态清理 `pctm_*` 表（保留 `pctm_schema_migrations`），因为 DDL 账号权限仅限该库；CI 每次运行使用独立 MySQL service 容器。
 - **TDX 行情日期**：TDX `SecurityQuotes` 响应无交易日期字段，行情日期由北京时间时钟与 `ObservedAt` 表达；引擎仍按当前北京时间交易日校验并使用，部署需保证 NTP 与网络延迟可控。
-- **回放覆盖**：回放补入提交 unknown→暂停、unknown 认领→resume、14:57 边界拒绝、超时撤单 4 个 P0 场景（含基本买入共 5 个）；崩溃窗口与 pending_submit 重启认领由引擎集成测试（真实 MySQL + 假时钟/假券商）覆盖。
+- **回放与崩溃注入**：`testdata/replay/` 使用强类型判别式步骤 DSL（`create_account/create_contract/signal/pause/resume/terminate/advance_clock/set_quote/broker_script/cancel/restart/crash/assert`），严格解码拒绝未知字段/重复键；manifest 含 16 个 P0 场景（含 unknown 认领/暂停、14:57 边界、超时撤单、方向释放、fill/terminal/pending_submit/合约创建/信号提交崩溃窗口）。`engine` 与 `store` 提供 nil-默认的 Hooks（经 context 注入，生产零开销）；`crash` 步骤通过测试二进制子进程 re-exec 在钩子点写快照后 `os.Exit(86)` 真实中止，父进程恢复 clock/券商调用日志后继续 `restart/assert`；CI 的 MySQL job 显式执行回放门禁，nightly 全量 `-count=2` 复跑。
+- **妙想 e2e**：nightly e2e job 增加 MySQL service；`TestMiaoxiangFullFlowAPIServer` 使用真实 API handler、真实 MySQL、真实妙想适配器对接确定性 stub 券商，覆盖开户/重开、契约、信号 accepted/rejected/queued、下单、成交、撤单确认、事件游标、跨调用方隔离、重启自动恢复、错误 API Key 与日志 canary；真实网络读取验证仍需 environment secrets，缺少凭据时 nightly 硬失败。

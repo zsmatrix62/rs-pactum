@@ -30,15 +30,25 @@ func TestConfigPermissionsTrailingAndCalendarTime(t *testing.T) {
 }
 
 func TestValidateMySQLDSNTLSModes(t *testing.T) {
+	remote := "u:p@tcp(mysql.example.com:3306)/d?parseTime=true&loc=UTC&clientFoundRows=true"
+	if err := validateMySQLDSN(remote, false); err == nil {
+		t.Fatal("cross-host plaintext DSN must be rejected by default")
+	}
+	if err := validateMySQLDSN(remote+"&tls=true", false); err != nil {
+		t.Fatalf("cross-host verified TLS should pass: %v", err)
+	}
+	if err := validateMySQLDSN(remote, true); err != nil {
+		t.Fatalf("explicitly allowed plaintext remote should pass: %v", err)
+	}
 	base := "u:p@tcp(127.0.0.1:3306)/d?parseTime=true&loc=UTC&clientFoundRows=true"
-	if err := validateMySQLDSN(base); err != nil {
+	if err := validateMySQLDSN(base, false); err != nil {
 		t.Fatalf("base dsn should pass: %v", err)
 	}
-	if err := validateMySQLDSN(base + "&tls=true"); err != nil {
+	if err := validateMySQLDSN(base+"&tls=true", false); err != nil {
 		t.Fatalf("tls=true should pass: %v", err)
 	}
 	for _, mode := range []string{"skip-verify", "false", "preferred"} {
-		if err := validateMySQLDSN(base + "&tls=" + mode); err == nil {
+		if err := validateMySQLDSN(base+"&tls="+mode, false); err == nil {
 			t.Fatalf("tls=%s must be rejected", mode)
 		}
 	}

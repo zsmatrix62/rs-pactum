@@ -186,6 +186,15 @@ func (f *Fake) Calls() []Call {
 	return out
 }
 
+func (f *Fake) RestoreCalls(methods []Method) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range methods {
+		f.seq++
+		f.calls = append(f.calls, Call{Seq: f.seq, Method: m})
+	}
+}
+
 func (f *Fake) CallsOf(m Method) []Call {
 	all := f.Calls()
 	var out []Call

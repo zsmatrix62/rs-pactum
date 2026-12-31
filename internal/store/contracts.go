@@ -201,6 +201,7 @@ func (s *Store) CreateContract(ctx context.Context, in NewContract) (CreateResul
 			return err
 		}
 		result = CreateResult{Created: true, Contract: c}
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.BeforeCreateContractCommit }))
 		return nil
 	})
 	if err != nil {
@@ -223,6 +224,9 @@ func (s *Store) CreateContract(ctx context.Context, in NewContract) (CreateResul
 			return CreateResult{}, err
 		}
 		return CreateResult{}, err
+	}
+	if result.Created {
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.AfterCreateContractCommitBeforeResponse }))
 	}
 	return result, nil
 }
@@ -406,6 +410,7 @@ func (s *Store) ContractCounts(ctx context.Context, contractID contract.Contract
 // ControlContract atomically executes pause/resume/terminate using a pure decider.
 func (s *Store) ControlContract(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID, now time.Time, decide func(contract.Contract, int64) (ControlDecision, error)) (contract.Contract, error) {
 	var out contract.Contract
+	terminalTransition := false
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockCallerRowTx(ctx, tx, callerID); err != nil {
 			return err
@@ -440,6 +445,7 @@ func (s *Store) ControlContract(ctx context.Context, callerID contract.CallerID,
 			return err
 		}
 		if dec.Status.Terminal() {
+			terminalTransition = true
 			if _, err := tx.ExecContext(ctx, `DELETE FROM pctm_contract_directions WHERE contract_id=?`, contractID); err != nil {
 				return err
 			}
@@ -462,10 +468,16 @@ func (s *Store) ControlContract(ctx context.Context, callerID contract.CallerID,
 			return err
 		}
 		out = c
+		if terminalTransition {
+			runHook(hookField(ctx, func(h *Hooks) func() { return h.BeforeTerminalReleaseCommit }))
+		}
 		return nil
 	})
 	if err != nil {
 		return contract.Contract{}, err
+	}
+	if terminalTransition {
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.AfterTerminalReleaseCommit }))
 	}
 	if err := s.fillContractDerived(ctx, &out); err != nil {
 		return contract.Contract{}, err

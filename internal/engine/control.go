@@ -14,6 +14,7 @@ import (
 )
 
 func (e *Engine) PauseContract(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID) (contract.Contract, error) {
+	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
 	return e.st.ControlContract(ctx, callerID, contractID, now, func(c contract.Contract, unknown int64) (store.ControlDecision, error) {
 		if c.Status.Terminal() {
@@ -27,6 +28,7 @@ func (e *Engine) PauseContract(ctx context.Context, callerID contract.CallerID, 
 }
 
 func (e *Engine) TerminateContract(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID) (contract.Contract, error) {
+	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
 	c, err := e.st.ControlContract(ctx, callerID, contractID, now, func(c contract.Contract, unknown int64) (store.ControlDecision, error) {
 		if c.Status == contract.ContractTerminated {
@@ -48,6 +50,7 @@ func (e *Engine) TerminateContract(ctx context.Context, callerID contract.Caller
 }
 
 func (e *Engine) ResumeContract(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID) (contract.Contract, error) {
+	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
 	c, err := e.st.GetContract(ctx, callerID, contractID)
 	if err != nil {

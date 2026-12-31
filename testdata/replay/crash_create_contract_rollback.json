@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "scenario_id": "crash_create_contract_rollback",
+  "steps": [
+    {"kind": "create_account"},
+    {"kind": "create_contract", "client_contract_id": "replay-crash-create"},
+    {"kind": "crash", "at": "BeforeCreateContractCommit"},
+    {"kind": "assert", "invariant": "contract_absent", "client_contract_id": "replay-crash-create"},
+    {"kind": "assert", "invariant": "submit_calls_zero"}
+  ]
+}

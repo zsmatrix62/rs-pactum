@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "scenario_id": "crash_signal_after_commit",
+  "steps": [
+    {"kind": "create_account"},
+    {"kind": "broker_script", "method": "snapshot", "cash_cents": 100000000},
+    {"kind": "broker_script", "method": "orders", "complete": true},
+    {"kind": "create_contract", "client_contract_id": "replay-crash-signal"},
+    {"kind": "signal", "signal_id": "replay-sig-crash"},
+    {"kind": "crash", "at": "AfterSignalAcceptCommit"},
+    {"kind": "restart"},
+    {"kind": "assert", "invariant": "contract_status", "client_contract_id": "replay-crash-signal", "status": "completed"},
+    {"kind": "assert", "invariant": "order_status", "client_contract_id": "replay-crash-signal", "status": "canceled"},
+    {"kind": "assert", "invariant": "order_count", "client_contract_id": "replay-crash-signal", "count": 1},
+    {"kind": "assert", "invariant": "submit_calls_zero"},
+    {"kind": "assert", "invariant": "direction_released", "client_contract_id": "replay-crash-signal"}
+  ]
+}

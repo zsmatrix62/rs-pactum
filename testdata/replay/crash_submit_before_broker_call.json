@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "scenario_id": "crash_submit_before_broker_call",
+  "steps": [
+    {"kind": "create_account"},
+    {"kind": "broker_script", "method": "snapshot", "cash_cents": 100000000},
+    {"kind": "broker_script", "method": "orders", "complete": true},
+    {"kind": "broker_script", "method": "submit", "outcome": "accepted"},
+    {"kind": "create_contract", "client_contract_id": "replay-crash-before-call"},
+    {"kind": "signal", "signal_id": "replay-sig-before-call"},
+    {"kind": "crash", "at": "AfterSubmitStartedBeforeBrokerCall"},
+    {"kind": "restart"},
+    {"kind": "assert", "invariant": "unknown_paused", "client_contract_id": "replay-crash-before-call"},
+    {"kind": "assert", "invariant": "order_status", "client_contract_id": "replay-crash-before-call", "status": "unknown"},
+    {"kind": "assert", "invariant": "order_count", "client_contract_id": "replay-crash-before-call", "count": 1},
+    {"kind": "assert", "invariant": "submit_calls_zero"}
+  ]
+}

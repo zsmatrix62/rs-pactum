@@ -80,6 +80,7 @@ func (s *Store) AcceptSignal(ctx context.Context, callerID contract.CallerID, co
 	var (
 		receipt SignalRow
 		plan    contract.SignalPlan
+		mutated bool
 	)
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		// Lock pctm_callers row first to establish event sequence order.
@@ -124,7 +125,12 @@ func (s *Store) AcceptSignal(ctx context.Context, callerID contract.CallerID, co
 			return nil
 		}
 		receipt, err = s.applySignalPlanTx(ctx, tx, callerID, c, input, now, &plan, nil)
-		return err
+		if err != nil {
+			return err
+		}
+		mutated = true
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.BeforeSignalAcceptCommit }))
+		return nil
 	})
 	if err != nil {
 		if _, dup := isDup(err); dup {
@@ -133,6 +139,9 @@ func (s *Store) AcceptSignal(ctx context.Context, callerID contract.CallerID, co
 			}
 		}
 		return SignalRow{}, contract.SignalPlan{}, err
+	}
+	if mutated {
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.AfterSignalAcceptCommit }))
 	}
 	return receipt, plan, nil
 }

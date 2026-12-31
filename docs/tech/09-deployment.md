@@ -71,7 +71,7 @@ WantedBy=multi-user.target
 | 配置项 | 默认/要求 |
 |---|---|
 | `mode` | `prod`（默认）/ `dev`；dev 仅本地开发/测试，允许 dev env key |
-| `db.dsn` | 必填（DML 运行账号）；参数须含 `parseTime=true&loc=UTC&clientFoundRows=true`、禁用多语句；跨主机强制 TLS 并校验证书 |
+| `db.dsn` | 必填（DML 运行账号）；参数须含 `parseTime=true&loc=UTC&clientFoundRows=true`、禁用多语句；跨主机默认强制 TLS 并校验证书（异常受控环境需显式 `db.allow_plaintext_remote=true`，默认 false，须审计记录） |
 | `db.migrate_dsn` | `migrate` 专用 DDL 账号；`serve` 不读取/不使用；`config check --online` 分别校验两个 DSN 会话参数；不打印密码 |
 | `db.tx_timeout` / `db.pool` | 事务 10s（> lock wait 5s）；`MaxOpen=20/MaxIdle=10/Lifetime=5m/IdleTime=1m`（05） |
 | `keys.encryption_file` / `fingerprint_file` / `fuyao_api_key_file` | 默认上述路径，加密/指纹文件路径可被对应 `PACTUM_*_KEYS_FILE` 覆盖；fuyao key 文件缺/不可读/权限错 → 启动与 `config check` 失败 |

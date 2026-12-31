@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "scenario_id": "crash_after_contract_commit",
+  "steps": [
+    {"kind": "create_account"},
+    {"kind": "create_contract", "client_contract_id": "replay-crash-after-contract"},
+    {"kind": "crash", "at": "AfterCreateContractCommitBeforeResponse"},
+    {"kind": "assert", "invariant": "contract_status", "client_contract_id": "replay-crash-after-contract", "status": "active"},
+    {"kind": "assert", "invariant": "order_count", "client_contract_id": "replay-crash-after-contract", "count": 0},
+    {"kind": "assert", "invariant": "submit_calls_zero"}
+  ]
+}

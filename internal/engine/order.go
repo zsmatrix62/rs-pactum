@@ -19,6 +19,7 @@ type orderGroupKey struct {
 
 // PollOrdersOnce polls submitted/partially_filled orders, advances fills and sends timeout cancels.
 func (e *Engine) PollOrdersOnce(ctx context.Context) {
+	ctx = e.withHooks(ctx)
 	due, err := e.st.ListDueOrders(ctx)
 	if err != nil {
 		e.log.Error("list due orders failed", "error", err)
@@ -219,6 +220,7 @@ func brokerErrKind(err error) broker.ErrorKind {
 
 // PollUnknownOnce performs read-only polling for bound unknown orders (never unpauses contract).
 func (e *Engine) PollUnknownOnce(ctx context.Context) {
+	ctx = e.withHooks(ctx)
 	list, err := e.st.ListUnknownOrders(ctx)
 	if err != nil {
 		e.log.Error("list unknown orders failed", "error", err)
@@ -266,6 +268,7 @@ func (e *Engine) PollUnknownOnce(ctx context.Context) {
 
 // ClosingReconcileOnce handles 15:00+ and prior-day non-terminal orders.
 func (e *Engine) ClosingReconcileOnce(ctx context.Context) {
+	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
 	today := market.BeijingDate(now)
 	bt := now.In(market.BeijingLocation())

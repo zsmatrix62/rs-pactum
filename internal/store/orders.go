@@ -279,26 +279,26 @@ func lockCallerRowTx(ctx context.Context, tx *sql.Tx, callerID contract.CallerID
 }
 
 // finishSubmitTx updates order and contract after a submit result.
-func (s *Store) finishSubmitTx(ctx context.Context, tx *sql.Tx, in SubmitObservation) error {
+func (s *Store) finishSubmitTx(ctx context.Context, tx *sql.Tx, in SubmitObservation) (bool, error) {
 	callerID, contractID, err := lockCallerForOrder(ctx, tx, in.OrderID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := lockCallerRowTx(ctx, tx, callerID); err != nil {
-		return err
+		return false, err
 	}
 	crow := tx.QueryRowContext(ctx, `SELECT `+contractSelectColumns+` FROM pctm_contracts WHERE contract_id=? FOR UPDATE`, contractID)
 	c, err := scanContract(crow)
 	if err != nil {
-		return err
+		return false, err
 	}
 	orow := tx.QueryRowContext(ctx, `SELECT `+orderColumns+` FROM pctm_orders WHERE order_id=? FOR UPDATE`, in.OrderID)
 	cur, err := scanOrder(orow)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if cur.Status != contract.OrderPendingSubmit || cur.BrokerOrderID != nil {
-		return ErrStaleTransition
+		return false, ErrStaleTransition
 	}
 	status := in.Status
 	filled := cur.FilledQty
@@ -316,14 +316,14 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx *sql.Tx, in SubmitObserva
 		string(status), int64(filled), ptrStr(in.BrokerOrderID), ptrStr(in.BrokerOrderNo), ptrStr(in.BrokerOrderDate), ptrStr(in.BrokerRawStatus), ptrStr(in.RejectReason), ptrTime(submittedAt), in.Now.UTC(), in.Now.UTC(), in.OrderID); err != nil {
 		if msg, dup := isDup(err); dup {
 			if strings.Contains(msg, "uk_orders_broker_id") {
-				return &UniqueConflict{Constraint: "uk_orders_broker_id"}
+				return false, &UniqueConflict{Constraint: "uk_orders_broker_id"}
 			}
 			if strings.Contains(msg, "uk_orders_emtl_ref") {
-				return &UniqueConflict{Constraint: "uk_orders_emtl_ref"}
+				return false, &UniqueConflict{Constraint: "uk_orders_emtl_ref"}
 			}
-			return &UniqueConflict{Constraint: "orders_unique"}
+			return false, &UniqueConflict{Constraint: "orders_unique"}
 		}
-		return err
+		return false, err
 	}
 	cur.Status = status
 	cur.FilledQty = filled
@@ -337,6 +337,7 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx *sql.Tx, in SubmitObserva
 	cur.UpdatedAt = in.Now.UTC()
 	// contract progression
 	newContractStatus := c.Status
+	terminalTransition := false
 	if !c.Status.Terminal() {
 		if status == contract.OrderUnknown {
 			if c.Status == contract.ContractActive {
@@ -345,7 +346,7 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx *sql.Tx, in SubmitObserva
 		} else {
 			acceptedCount, _, _, _, _, cerr := countsTx(ctx, tx, c.ContractID, cur.TradeDate)
 			if cerr != nil {
-				return cerr
+				return false, cerr
 			}
 			if !c.Spec.Type.IsRepeat() || acceptedCount >= c.Spec.Params.MaxCount {
 				newContractStatus = contract.ContractCompleted
@@ -363,35 +364,36 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx *sql.Tx, in SubmitObserva
 		if newContractStatus.Terminal() {
 			t := in.Now.UTC()
 			ended = &t
+			terminalTransition = true
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE pctm_contracts SET status=?, updated_at=?, ended_at=COALESCE(?, ended_at) WHERE contract_id=?`, string(newContractStatus), in.Now.UTC(), ended, c.ContractID); err != nil {
-			return err
+			return false, err
 		}
 		c.Status = newContractStatus
 		if newContractStatus.Terminal() {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM pctm_contract_directions WHERE contract_id=?`, c.ContractID); err != nil {
-				return err
+				return false, err
 			}
 			if err := dropQueuedSignalsTx(ctx, tx, c, in.Now, contract.EventSignalDropped); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if newContractStatus == contract.ContractPaused {
 			ev := contractEvent(c, contract.EventContractPaused, ended)
 			if _, err := appendEventTx(ctx, tx, callerID, contract.EventContractPaused, c.Spec.AccountKey, c.ContractID, ev, in.Now); err != nil {
-				return err
+				return false, err
 			}
 		} else if newContractStatus == contract.ContractCompleted {
 			ev := contractEvent(c, contract.EventContractCompleted, ended)
 			if _, err := appendEventTx(ctx, tx, callerID, contract.EventContractCompleted, c.Spec.AccountKey, c.ContractID, ev, in.Now); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 	if in.EventType != "" {
 		data := contract.OrderEventData{OrderID: cur.OrderID, ContractID: cur.ContractID, Status: cur.Status, FilledQty: cur.FilledQty, BrokerOrderID: cur.BrokerOrderID, BrokerOrderNo: cur.BrokerOrderNo, RejectReason: cur.RejectReason, TradeDate: cur.TradeDate}
 		if _, err := appendEventTx(ctx, tx, callerID, in.EventType, c.Spec.AccountKey, c.ContractID, data, in.Now); err != nil {
-			return err
+			return false, err
 		}
 	}
 	auditPayload := in.AuditPayload
@@ -400,13 +402,27 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx *sql.Tx, in SubmitObserva
 	}
 	oid := cur.OrderID
 	if err := s.appendAuditTx(ctx, tx, AuditInput{CallerID: &callerID, AccountKey: &c.Spec.AccountKey, ContractID: &c.ContractID, OrderID: &oid, Kind: contract.AuditOrderSubmitResult, Payload: auditPayload, At: in.Now}); err != nil {
-		return err
+		return false, err
 	}
-	return nil
+	if terminalTransition {
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.BeforeTerminalReleaseCommit }))
+	}
+	return terminalTransition, nil
 }
 
 func (s *Store) FinishSubmit(ctx context.Context, in SubmitObservation) error {
-	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error { return s.finishSubmitTx(ctx, tx, in) })
+	terminal := false
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var hookTerminal bool
+		var terr error
+		hookTerminal, terr = s.finishSubmitTx(ctx, tx, in)
+		terminal = hookTerminal
+		return terr
+	})
+	if err == nil && terminal {
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.AfterTerminalReleaseCommit }))
+	}
+	return err
 }
 
 func validOrderTransition(from, to contract.OrderStatus) bool {
@@ -444,7 +460,9 @@ func (s *Store) ApplyOrderUpdate(ctx context.Context, in OrderUpdateInput) error
 		}
 		return err
 	}
-	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	insertedFill := false
+	terminalRelease := false
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockCallerRowTx(ctx, tx, contract.CallerID(callerStr)); err != nil {
 			return err
 		}
@@ -469,7 +487,6 @@ func (s *Store) ApplyOrderUpdate(ctx context.Context, in OrderUpdateInput) error
 		if filled < 0 || filled > cur.Qty {
 			return fmt.Errorf("filled qty out of range: %d/%d", filled, cur.Qty)
 		}
-		insertedFill := false
 		for _, f := range in.Fills {
 			res, err := tx.ExecContext(ctx, `INSERT IGNORE INTO pctm_fills(order_id, broker_order_id, trade_id, qty, price_cents, traded_at, created_at) VALUES(?,?,?,?,?,?,?)`,
 				in.OrderID, f.BrokerOrderID, f.TradeID, int64(f.Qty), int64(f.PriceCents), f.TradedAt.UTC(), in.Now.UTC())
@@ -572,6 +589,7 @@ func (s *Store) ApplyOrderUpdate(ctx context.Context, in OrderUpdateInput) error
 				}
 				c.Status = newStatus
 				if newStatus.Terminal() {
+					terminalRelease = true
 					if _, err := tx.ExecContext(ctx, `DELETE FROM pctm_contract_directions WHERE contract_id=?`, c.ContractID); err != nil {
 						return err
 					}
@@ -612,8 +630,24 @@ func (s *Store) ApplyOrderUpdate(ctx context.Context, in OrderUpdateInput) error
 		if err := s.appendAuditTx(ctx, tx, AuditInput{CallerID: (*contract.CallerID)(&callerStr), AccountKey: &c.Spec.AccountKey, ContractID: &c.ContractID, OrderID: &oid, Kind: contract.AuditOrderUpdate, Payload: payload, At: in.Now}); err != nil {
 			return err
 		}
+		if insertedFill {
+			runHook(hookField(ctx, func(h *Hooks) func() { return h.AfterFillWriteBeforeCommit }))
+		}
+		if terminalRelease {
+			runHook(hookField(ctx, func(h *Hooks) func() { return h.BeforeTerminalReleaseCommit }))
+		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if insertedFill {
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.AfterFillCommit }))
+	}
+	if terminalRelease {
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.AfterTerminalReleaseCommit }))
+	}
+	return nil
 }
 
 func (s *Store) RecordCancelAttempt(ctx context.Context, orderID contract.OrderID, now time.Time) (bool, error) {
@@ -721,6 +755,7 @@ func (s *Store) ReclaimStuckPendingSubmit(ctx context.Context, orderID contract.
 		if err := s.appendAuditTx(ctx, tx, AuditInput{CallerID: &callerID, AccountKey: &c.Spec.AccountKey, ContractID: &c.ContractID, OrderID: &oid, Kind: contract.AuditOrderReclaimed, Payload: mustJSON(cur), At: now}); err != nil {
 			return err
 		}
+		runHook(hookField(ctx, func(h *Hooks) func() { return h.BeforeReclaimCommit }))
 		return nil
 	})
 	return changed, err

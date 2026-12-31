@@ -1,14 +1,18 @@
 {
   "schema_version": 1,
   "scenario_id": "basic_buy",
-  "contract": {
-    "client_contract_id": "replay-basic-buy",
-    "type": "buy",
-    "symbol": "600519.SH",
-    "quantity": {"unit": "shares", "value": 100},
-    "valid_until": "2026-12-31T15:00:00+08:00",
-    "price": {"mode": "limit", "limit_price": 1650.00}
-  },
-  "signal": {"signal_id": "replay-sig-1", "kind": "buy"},
-  "expect": {"signal_result": "accepted", "contract_status": "completed", "order_status": "submitted"}
+  "steps": [
+    {"kind": "create_account"},
+    {"kind": "broker_script", "method": "snapshot", "cash_cents": 100000000},
+    {"kind": "broker_script", "method": "orders", "complete": true},
+    {"kind": "broker_script", "method": "submit", "outcome": "accepted", "ref": {"id": "20261231_replay_1", "short_id": "replay_1", "date": "20261231"}},
+    {"kind": "create_contract", "client_contract_id": "replay-basic-buy", "type": "buy", "symbol": "600519.SH", "quantity": {"unit": "shares", "value": 100}, "price": {"mode": "limit", "limit_price_cents": 165000}},
+    {"kind": "signal", "signal_id": "replay-sig-1"},
+    {"kind": "assert", "invariant": "contract_status", "client_contract_id": "replay-basic-buy", "status": "completed"},
+    {"kind": "assert", "invariant": "order_status", "client_contract_id": "replay-basic-buy", "status": "submitted"},
+    {"kind": "assert", "invariant": "order_count", "client_contract_id": "replay-basic-buy", "count": 1},
+    {"kind": "assert", "invariant": "submit_calls_exactly_once"},
+    {"kind": "assert", "invariant": "direction_released", "client_contract_id": "replay-basic-buy"},
+    {"kind": "assert", "invariant": "audit_present", "client_contract_id": "replay-basic-buy"}
+  ]
 }

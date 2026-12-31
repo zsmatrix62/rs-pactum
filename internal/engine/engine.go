@@ -38,6 +38,7 @@ type Engine struct {
 	wg        sync.WaitGroup
 	recoverMu sync.Mutex
 	recovered map[contract.AccountKey]bool
+	hooks     *hooks
 }
 
 func New(st *store.Store, acct *account.Service, quotes market.QuoteSource, cal market.CalendarSource, clk clock.Clock, cfg config.EngineConfig, log *slog.Logger) *Engine {
@@ -100,6 +101,18 @@ func (e *Engine) markRecovered(key contract.AccountKey) {
 	e.recoverMu.Lock()
 	e.recovered[key] = true
 	e.recoverMu.Unlock()
+}
+
+// WaitRecovered waits until an account has completed startup recovery or timeout expires.
+func (e *Engine) WaitRecovered(key contract.AccountKey, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if e.isRecovered(key) {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return e.isRecovered(key)
 }
 
 func (e *Engine) calendarAvailable(ctx context.Context, now time.Time) (bool, error) {
@@ -213,6 +226,7 @@ func (e *Engine) nextCalendarRefreshTarget(now time.Time) time.Time {
 }
 
 func (e *Engine) CreateContract(ctx context.Context, callerID contract.CallerID, spec contract.Spec) (store.CreateResult, error) {
+	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
 	if err := contract.ValidateCreateTime(spec, now); err != nil {
 		return store.CreateResult{}, err

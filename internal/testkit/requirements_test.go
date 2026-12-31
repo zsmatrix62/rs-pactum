@@ -70,11 +70,15 @@ func TestRequirementTraceability(t *testing.T) {
 	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if manifest.SchemaVersion != 1 || len(manifest.Scenarios) < 5 {
+	if manifest.SchemaVersion != 1 || len(manifest.Scenarios) < 16 {
 		t.Fatalf("replay manifest incomplete: %+v", manifest)
 	}
 	scenarioIDs := map[string]bool{}
+	crashScenarios := 0
 	for _, sc := range manifest.Scenarios {
+		if strings.HasPrefix(sc.ID, "crash_") {
+			crashScenarios++
+		}
 		if sc.ID == "" || scenarioIDs[sc.ID] || sc.File == "" || len(sc.Refs) == 0 {
 			t.Fatalf("invalid replay scenario: %+v", sc)
 		}
@@ -90,5 +94,8 @@ func TestRequirementTraceability(t *testing.T) {
 				t.Fatalf("replay scenario %s references unknown requirement %s", sc.ID, ref)
 			}
 		}
+	}
+	if crashScenarios < 10 {
+		t.Fatalf("replay manifest must include subprocess crash scenarios, got %d", crashScenarios)
 	}
 }

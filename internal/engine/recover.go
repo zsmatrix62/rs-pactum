@@ -28,6 +28,7 @@ func (e *Engine) recoverAccount(ctx context.Context, key contract.AccountKey) bo
 }
 
 func (e *Engine) reconcileAccountStartup(ctx context.Context, key contract.AccountKey) error {
+	ctx = e.withHooks(ctx)
 	orders, err := e.st.ListNonTerminalOrdersByAccount(ctx, key)
 	if err != nil {
 		return err

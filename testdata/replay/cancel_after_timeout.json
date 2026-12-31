@@ -1,16 +1,18 @@
 {
   "schema_version": 1,
   "scenario_id": "cancel_after_timeout",
-  "kind": "cancel_after_timeout",
-  "contract": {
-    "client_contract_id": "replay-cancel-timeout",
-    "type": "buy",
-    "symbol": "600519.SH",
-    "quantity": {"unit": "shares", "value": 100},
-    "valid_until": "2026-12-31T15:00:00+08:00",
-    "price": {"mode": "limit", "limit_price": 1650.00},
-    "params": {"cancel_after_seconds": 1}
-  },
-  "signal": {"signal_id": "replay-sig-cancel", "kind": "buy"},
-  "expect": {"signal_result": "accepted", "contract_status": "completed", "order_status": "submitted", "cancel_calls": 1}
+  "steps": [
+    {"kind": "create_account"},
+    {"kind": "broker_script", "method": "snapshot", "cash_cents": 100000000},
+    {"kind": "broker_script", "method": "orders", "complete": true},
+    {"kind": "broker_script", "method": "submit", "outcome": "accepted", "ref": {"id": "20261231_cancel_1", "short_id": "cancel_1", "date": "20261231"}},
+    {"kind": "create_contract", "client_contract_id": "replay-cancel-timeout", "type": "buy", "cancel_after_seconds": 1},
+    {"kind": "signal", "signal_id": "replay-sig-cancel"},
+    {"kind": "broker_script", "method": "orders", "complete": true, "orders": [{"ref": {"id": "20261231_cancel_1", "short_id": "cancel_1", "date": "20261231", "symbol": "600519.SH"}, "symbol": "600519.SH", "side": "buy", "qty": 100, "filled_qty": 0, "limit_price_cents": 165000, "status": "submitted", "raw_status": "submitted"}]},
+    {"kind": "broker_script", "method": "cancel", "outcome": "submitted"},
+    {"kind": "advance_clock", "seconds": 5},
+    {"kind": "assert", "invariant": "contract_status", "client_contract_id": "replay-cancel-timeout", "status": "completed"},
+    {"kind": "assert", "invariant": "order_status", "client_contract_id": "replay-cancel-timeout", "status": "submitted"},
+    {"kind": "assert", "invariant": "cancel_calls_count", "count": 1}
+  ]
 }

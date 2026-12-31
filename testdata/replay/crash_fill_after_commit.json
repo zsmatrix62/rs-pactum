@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "scenario_id": "crash_fill_after_commit",
+  "steps": [
+    {"kind": "create_account"},
+    {"kind": "broker_script", "method": "snapshot", "cash_cents": 100000000},
+    {"kind": "broker_script", "method": "orders", "complete": true},
+    {"kind": "broker_script", "method": "submit", "outcome": "accepted", "ref": {"id": "20261231_fill_2", "short_id": "fill_2", "date": "20261231"}},
+    {"kind": "create_contract", "client_contract_id": "replay-crash-fill-after", "type": "repeat_buy", "quantity": {"unit": "shares", "value": 200}, "price": {"mode": "limit", "limit_price_cents": 165000}, "params": {"max_count": 2, "inflight_policy": "queue"}},
+    {"kind": "signal", "signal_id": "replay-sig-fill-after"},
+    {"kind": "broker_script", "method": "orders", "complete": true, "orders": [{"ref": {"id": "20261231_fill_2", "short_id": "fill_2", "date": "20261231", "symbol": "600519.SH"}, "symbol": "600519.SH", "side": "buy", "qty": 200, "filled_qty": 100, "limit_price_cents": 165000, "status": "partially_filled", "raw_status": "partial"}]},
+    {"kind": "broker_script", "method": "trades", "complete": true, "trades": [{"ref": {"id": "20261231_fill_2", "short_id": "fill_2", "date": "20261231", "symbol": "600519.SH"}, "trade_id": "T2", "price_cents": 165000, "qty": 100}]},
+    {"kind": "advance_clock", "seconds": 1},
+    {"kind": "crash", "at": "AfterFillCommit"},
+    {"kind": "broker_script", "method": "orders", "complete": true, "orders": [{"ref": {"id": "20261231_fill_2", "short_id": "fill_2", "date": "20261231", "symbol": "600519.SH"}, "symbol": "600519.SH", "side": "buy", "qty": 200, "filled_qty": 100, "limit_price_cents": 165000, "status": "partially_filled", "raw_status": "partial"}]},
+    {"kind": "restart"},
+    {"kind": "assert", "invariant": "contract_status", "client_contract_id": "replay-crash-fill-after", "status": "active"},
+    {"kind": "assert", "invariant": "order_status", "client_contract_id": "replay-crash-fill-after", "status": "partially_filled"},
+    {"kind": "assert", "invariant": "fill_count", "client_contract_id": "replay-crash-fill-after", "count": 1},
+    {"kind": "assert", "invariant": "submit_calls_exactly_once"}
+  ]
+}

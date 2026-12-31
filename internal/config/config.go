@@ -28,10 +28,11 @@ type Config struct {
 }
 
 type DBConfig struct {
-	DSN        string     `yaml:"dsn"`
-	MigrateDSN string     `yaml:"migrate_dsn"`
-	TxTimeout  Duration   `yaml:"tx_timeout"`
-	Pool       PoolConfig `yaml:"pool"`
+	DSN                  string     `yaml:"dsn"`
+	MigrateDSN           string     `yaml:"migrate_dsn"`
+	AllowPlaintextRemote bool       `yaml:"allow_plaintext_remote"`
+	TxTimeout            Duration   `yaml:"tx_timeout"`
+	Pool                 PoolConfig `yaml:"pool"`
 }
 
 type PoolConfig struct {
@@ -271,11 +272,11 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.DB.DSN) == "" {
 		return errors.New("db.dsn is required")
 	}
-	if err := validateMySQLDSN(c.DB.DSN); err != nil {
+	if err := validateMySQLDSN(c.DB.DSN, c.DB.AllowPlaintextRemote); err != nil {
 		return fmt.Errorf("db.dsn: %w", err)
 	}
 	if c.DB.MigrateDSN != "" {
-		if err := validateMySQLDSN(c.DB.MigrateDSN); err != nil {
+		if err := validateMySQLDSN(c.DB.MigrateDSN, c.DB.AllowPlaintextRemote); err != nil {
 			return fmt.Errorf("db.migrate_dsn: %w", err)
 		}
 	}
@@ -352,7 +353,7 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func validateMySQLDSN(dsn string) error {
+func validateMySQLDSN(dsn string, allowPlaintextRemote bool) error {
 	mc, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return err
@@ -367,7 +368,26 @@ func validateMySQLDSN(dsn string) error {
 	case "skip-verify", "false", "preferred":
 		return errors.New("tls mode must verify certificates (true or custom); skip-verify/false/preferred are rejected")
 	}
+	if !isLoopbackMySQL(mc) && mc.TLSConfig == "" && !allowPlaintextRemote {
+		return errors.New("cross-host MySQL requires verified TLS (tls=true or custom); set db.allow_plaintext_remote only for an explicitly audited controlled environment")
+	}
 	return nil
+}
+
+func isLoopbackMySQL(mc *mysql.Config) bool {
+	if strings.EqualFold(mc.Net, "unix") {
+		return true
+	}
+	host := mc.Addr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func isLoopbackListen(addr string) bool {
