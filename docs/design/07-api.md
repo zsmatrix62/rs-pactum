@@ -64,7 +64,7 @@
 
 ### `POST /v1/contracts` 创建契约
 
-请求体 = `03` 的契约实例（`client_contract_id`、`type`、`account_key`、`symbol`、`quantity`、`valid_until`、`price`、`cancel_after_seconds`；`repeat_*` 另有 `max_count`、`daily_max_count`、`max_days`、`inflight_policy`）。
+请求体 = `03` 的契约实例：公共字段（`client_contract_id`、`type`、`account_key`、`symbol`、`quantity`、`valid_until`、`price`、`cancel_after_seconds`）+ 类型专属 `params` 对象（`repeat_*`：`max_count`、`daily_max_count`、`max_days`、`inflight_policy`；`buy`/`sell` 无 `params` 或 `{}`）。请求不传 `type_version`（由服务固定当前版本）。
 
 - `201`：新创建 → Contract 对象。
 - `200`：幂等重放（`client_contract_id` 同内容指纹）→ 同一 Contract 对象（不重新落库/占位）。
@@ -80,6 +80,7 @@ Contract 对象：创建时提交的已归一契约参数 + 服务字段：
   "contract_id": "ctr_xxx",
   "client_contract_id": "ct_001",
   "type": "repeat_sell",
+  "type_version": 1,
   "account_key": "acc_xxx",
   "symbol": "600519.SH",
   "status": "active",
@@ -87,10 +88,12 @@ Contract 对象：创建时提交的已归一契约参数 + 服务字段：
   "valid_until": "2026-12-30T15:00:00+08:00",
   "quantity": { "unit": "shares", "value": 100 },
   "price": { "mode": "opponent", "slippage": { "type": "bps", "value": 10 } },
-  "max_count": 3,
-  "daily_max_count": 1,
-  "max_days": 3,
-  "inflight_policy": "reject",
+  "params": {
+    "max_count": 3,
+    "daily_max_count": 1,
+    "max_days": 3,
+    "inflight_policy": "reject"
+  },
   "cancel_after_seconds": 30,
   "created_at": "2026-12-30T09:00:00+08:00",
   "updated_at": "2026-12-30T09:00:00+08:00",
@@ -98,7 +101,7 @@ Contract 对象：创建时提交的已归一契约参数 + 服务字段：
 }
 ```
 
-`status`：`active` / `paused` / `completed` / `expired` / `terminated`（见 `04`）；`pause_reason`：非 `paused` 时 `null`，`paused` 时为 `user` / `unknown` / `both`（由 `paused_by_user` 与是否存在 `unknown` 委托派生）；`ended_at` 进入终态时写入。
+`type_version`：服务在创建时固定的契约类型版本（旧版冻结、请求不传，见 `03`）；`params`：归一化后的类型专属参数（基础契约为 `{}`）；`status`：`active` / `paused` / `completed` / `expired` / `terminated`（见 `04`）；`pause_reason`：非 `paused` 时 `null`，`paused` 时为 `user` / `unknown` / `both`（由 `paused_by_user` 与是否存在 `unknown` 委托派生）；`ended_at` 进入终态时写入。
 
 ### `GET /v1/contracts` 契约列表
 
@@ -201,7 +204,7 @@ Contract 对象：创建时提交的已归一契约参数 + 服务字段：
 ```
 
 - 事件按调用方内单调顺序返回；`next_cursor` 作为下一次 `after`；无新事件时 `items` 为空、`next_cursor` 原样返回（若无 `after` 则返回当前最新游标）。
-- `type` 为 `04` 的事件清单（`contract.*` / `signal.*` / `order.*`）；`account_key` / `contract_id` 均属于当前调用方；`data` 带与该事件相关的 `signal_id` / `order_id` / `status` / 原因等字段。
+- `type` 为 `04` 的事件清单（`contract.*` / `signal.*` / `order.*`）；`account_key` / `contract_id` 均属于当前调用方；`data` 带与该事件相关的 `signal_id` / `order_id` / `status` / 原因等字段（`contract.*` 事件含 `type_version`）。
 - 事件游标是调用方级单调序列；带 `contract_id` / `account_key` 过滤时只返回匹配事件，`next_cursor` 指向最后一条返回事件的游标（无匹配时原样返回 `after`）。
 - 游标无效 → `400 INVALID_CURSOR`。
 

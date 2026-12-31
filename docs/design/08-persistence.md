@@ -68,10 +68,11 @@
 | `caller_id` | 所属调用方 |
 | `client_contract_id` | 下游幂等键 / 外部关联号 |
 | `type` | `buy` / `sell` / `repeat_buy` / `repeat_sell`（未来扩展） |
+| `type_version` | 创建时固定的契约类型语义版本（旧版冻结；请求不传） |
 | `account_key` / `symbol` | 账户引用、标的 |
 | `status` | `active` / `paused` / `completed` / `expired` / `terminated` |
 | `paused_by_user` | bool：下游是否主动暂停（进入 `paused` 写 true，恢复清 false）；是否存在 `unknown` 委托由 `orders.status='unknown'` 推导，`unknown` 暂停规则优先（存在 `unknown` 委托时不随 `valid_until`/`max_days` 自动结束） |
-| `params_json` | 归一化后的有效契约（canonical JSON，含全部公共与类型专属参数） |
+| `params_json` | 归一化后的有效契约（canonical JSON：公共字段 + `params` 对象 + 服务端解析的 `type_version`） |
 | `fingerprint` / `fingerprint_version` | 内容指纹与版本（幂等冲突判断） |
 | `valid_until` | 截止时间（冗余列，供到期扫描/索引；与 `params_json` 一致） |
 | `created_at` / `updated_at` / `ended_at` | 时间（`ended_at` 进入终态时写入） |
@@ -184,7 +185,7 @@
 
 | 操作 | 同一事务内 |
 |---|---|
-| 创建契约 | 锁 `callers` 行取事件序号 → 插入 `contracts` + 插入 `contract_directions` + `contract.created` 事件 + 审计；幂等重放只读比对，不写 |
+| 创建契约 | 锁 `callers` 行取事件序号 → 解析当前 `type_version` → 插入 `contracts`（写 `type_version`、`params_json`）+ 插入 `contract_directions` + `contract.created` 事件 + 审计；幂等重放只读比对客户端字段指纹（不含 `type_version`），不写 |
 | 信号受理 | 锁 `callers` 行取事件序号 → 锁契约行 → 当前读校验状态/方向/额度 → 插入 `signals` 回执 → 受理则插入 `orders`(`pending_submit`，写 `trade_date`) → 写事件/审计；拒绝/排队同样写 `signals` + 事件/审计 |
 | 排队出队 | 锁 `callers` 行取事件序号 → 锁契约行 → 取队首 `signals(queue_seq)` → 复核状态/额度/有效期 → 成功：插入订单、`queue_status=processed`、`order_id`、写 `signal.accepted` 等事件；失败：`queue_status=rejected`（或 `dropped`）；写事件/审计 |
 | 提交尝试 | 提交券商前：更新 `orders.submit_started_at` + 审计（落库后再发请求）；返回/超时后：更新 `submit_ended_at`（与结果更新同事务） |

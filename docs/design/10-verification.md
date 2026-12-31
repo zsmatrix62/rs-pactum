@@ -22,7 +22,7 @@
 
 1. **redshift-x 现有基线**：把现有交易场景/回放（如 153 回放场景、成交保障与滑点、订单与成交生命周期、异常与恢复场景）逐条映射到 pactum 语义；不搬业务代码；对有意差异逐条记录（如 `market_protection` 资金/数量折算口径、无自动重挂、无人工确认、无 Redshift 业务逻辑等）。
 2. **pactum 新场景**：按 `01`–`09` 文档重新设计全量场景，覆盖新增/差异规则：
-   - 起基础/派生契约（`buy`/`sell`/`repeat_buy`/`repeat_sell`）、参数校验与幂等指纹、`DIRECTION_CONFLICT` 方向占用
+   - 起基础/派生契约（`buy`/`sell`/`repeat_buy`/`repeat_sell`）、`params` 对象按 `(type, type_version)` schema 校验（基础契约空 `params`）、幂等指纹（不含 `type_version`）、`type_version` 冻结与升版后重放原契约、`DIRECTION_CONFLICT` 方向占用
    - 信号 `(caller, signal_id)` 去重/并发、被拒占 id、`kind` 方向匹配
    - `max_count`/`daily_max_count`/`max_days` 计数与跨日、排队 FIFO/过期/出队复核
    - 保护限价三模式、价格笼子、涨跌停封顶、数量 shares/amount 折算、涨停不追/跌停不卖

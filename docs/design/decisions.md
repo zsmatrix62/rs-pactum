@@ -15,13 +15,14 @@
 ## 契约模型
 
 - 基础契约 `buy` / `sell`（一次性）：一次信号 → 一笔委托；受理提交结果确定后 `completed`。
-- 派生契约 `repeat_buy` / `repeat_sell`：多次触发；参数 `max_count`、`daily_max_count`、`max_days`、`inflight_policy`（`reject` 默认 / `queue`）。
+- 派生契约 `repeat_buy` / `repeat_sell`：多次触发；类型专属参数位于 `params` 对象：`max_count`、`daily_max_count`、`max_days`、`inflight_policy`（`reject` 默认 / `queue`）；基础契约 `buy`/`sell` 无 `params`（省略或 `{}`）。
+- 契约类型版本：每类型内置 `type_version`（第一版均为 1）；创建时由服务固定并落库/返回（请求不传）；加法式变更不升版本、破坏性语义变化升版本；旧版冻结不迁移，新创建用最新版本；响应与 `contract.*` 事件带 `type_version`；旧版处理器保留到无活动旧版契约；`internal/contract` 按 `(type, type_version)` 维护 schema/校验/状态机。
 - 公共字段：`client_contract_id`、`type`、`account_key`、`symbol`、`quantity`（`shares`/`amount`，amount 单位分）、`valid_until`、`price`、`cancel_after_seconds`。
 - `price.mode`：`limit`（`limit_price` 元，最多 2 位小数）/ `opponent`（`slippage: none|bps 1-2000|amount_cents 1-1,000,000`）/ `market_protection`（涨跌停保护价，无参数）。
 - 信号字段：`signal_id`、`kind`（`buy`/`sell`）、`occurred_at`、可选 `expires_at`；信号带原语方向，契约类型 + 状态决定是否接受；第一版 `buy`/`repeat_buy` 只收 `buy`，`sell`/`repeat_sell` 只收 `sell`。
 - 次数消耗点：受理信号并创建委托（`pending_submit`）即扣次数（发送前被终止/到期撤销、提交后被拒/撤单/部分成交都不退）；提交前校验不过不消耗。
 - 方向占用：每类型声明 `directions`（v1 单方向；做 T 等 `{buy,sell}`）；同账户+同标的进行中（`active`/`paused`，含 `unknown` 暂停）契约方向集合不重叠；创建冲突 `409 DIRECTION_CONFLICT`；终态同事务释放；幂等重放先于冲突检查；创建不查券商委托；靠数据库唯一约束 `(account_key, symbol, direction)`。
-- 创建幂等：`client_contract_id` 调用方内永久唯一；有效契约规范化 + RFC 8785 JCS + `SHA-256("pactum.contract.v1\x00" || canonical)` 指纹；同指纹重放返回原契约，不同 `409 CONTRACT_ID_CONFLICT`；实现库：validator/v10（校验）、gowebpki/jcs（规范化）。
+- 创建幂等：`client_contract_id` 调用方内永久唯一；有效契约规范化 + RFC 8785 JCS + `SHA-256("pactum.contract.v1\x00" || canonical)` 指纹（仅客户端提交字段：公共信封 + `params`，不含服务端解析的 `type_version`）；同指纹重放返回原契约，不同 `409 CONTRACT_ID_CONFLICT`；实现库：validator/v10（校验）、gowebpki/jcs（规范化）。
 - 字段校验严格：拒绝未知字段/类型不符/缺失/null/非法枚举；错误含字段路径+原因+错误码；`symbol ^[0-9]{6}\.(SH|SZ|BJ)$`；时间 RFC3339；`valid_until` 晚于创建时间；`expires_at` 晚于 `occurred_at` 且不晚于 `valid_until`；`daily_max_count ≤ max_count`。
 - 仅 `buy`/`sell` 是交易原语；方向与阶段由契约配置 + 服务端状态推导；多腿契约须匹配当前期望腿，非期望腿拒绝且不入队。
 

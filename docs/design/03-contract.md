@@ -23,7 +23,7 @@
 契约
 ├─ 公共信封（所有类型共用）
 │    client_contract_id, type, account_key, symbol, quantity,
-│    price, valid_until, cancel_after_seconds
+│    price, valid_until, cancel_after_seconds, params（类型专属）
 ├─ 基础契约（原子，一次执行）
 │    ├─ buy   ：一次买入
 │    └─ sell  ：一次卖出
@@ -33,7 +33,7 @@
 ```
 
 - **基础契约** `buy` / `sell`：一个信号触发一笔委托，唯一一次执行结束后契约结束；只落库契约记录、那一笔委托状态和事件/审计，没有次数、队列、轮次等跨多次执行的累计状态。
-- **派生契约** `repeat_buy` / `repeat_sell`：继承公共信封，增加重复触发与累计状态规则（`max_count`、`inflight_policy`、排队过期、次数消耗等）；第一版的多次买卖由这两个类型承载。
+- **派生契约** `repeat_buy` / `repeat_sell`：继承公共信封，在 `params` 中增加重复触发与累计状态规则（`max_count`、`inflight_policy`、排队过期、次数消耗等）；第一版的多次买卖由这两个类型承载。
 - 以后新增做 T、分阶段建仓/止盈等，同样作为派生契约类型（写服务代码 + 发版），不改 `buy`/`sell` 的基础语义。
 - 每个契约类型在 `internal/contract` 元数据里声明自己使用的原语方向集合 `directions`：`buy` / `repeat_buy` = `{buy}`，`sell` / `repeat_sell` = `{sell}`；未来做 T 等组合契约声明 `{buy, sell}`。组合契约仍是一个 `contract_id`，内部腿/轮次由该类型状态机维护（全契约任一时刻最多一笔在途；信号须匹配当前期望腿）。
 - 「派生」是概念上的具体类型，不是 Go 继承。实现为：公共字段 + `type` 判别 + 按类型分派规则。
@@ -52,7 +52,11 @@
 | `price` | 是 | `mode: limit \| opponent \| market_protection`：限价带 `limit_price`；对手价带 `slippage: {type: none \| bps \| amount_cents, value?}`（`bps` 1–2000；`amount_cents` 1–1,000,000 分）；市价保护限价用涨停/跌停保护价（第一版涨跌停不追保护固定启用，缺所需涨跌停价即拒绝信号；回退最新价仅理论定义），无参数；价格精度 0.01 元（整数分），非 0.01 最小价位的证券第一版拒绝信号 |
 | `cancel_after_seconds` | 否 | 每笔委托的超时撤单时限；不填 = 不自动撤单，挂到券商当日有效期结束 |
 
-## 派生契约专属字段（`repeat_buy` / `repeat_sell`）
+## 类型专属字段（`params`）
+
+- `params` 是公共信封同一层的对象，承载类型专属参数，按 `(type, type_version)` 的 schema 严格校验（未知字段拒绝）。
+- 基础契约 `buy` / `sell`：无专属参数（`params` 省略或 `{}`；出现任何字段即校验失败）。
+- `repeat_buy` / `repeat_sell` 的 `params`：
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
@@ -96,6 +100,14 @@
 - 方向占用与契约落库在同一事务写入（每个方向一行，数据库唯一约束 `(account_key, symbol, direction)` 保证并发创建互斥，不靠进程内锁）；创建时不查询券商委托。
 - 第一版只有单方向类型，行为等价于原来的「同方向唯一、买卖可并存」。
 
+## 契约类型版本（`type_version`）
+
+- 每个契约类型有内置语义版本 `type_version`（第一版 `buy` / `sell` / `repeat_buy` / `repeat_sell` 均为 `1`）；创建时由服务固定当前最新版本并落库/返回，**请求体不传 `type_version`**。
+- 加法式变更（新增可选字段/默认值）可不升版本；破坏性语义变化（参数含义、状态机、执行规则改变）必须升 `type_version`。
+- 旧版冻结：已有契约按创建时的 `type_version` 执行，不自动升级/迁移；新创建使用最新版本；响应与 `contract.*` 事件带 `type_version`。
+- 旧版本 schema/校验/状态机处理器保留到没有非终态旧版本契约在使用；历史 `params_json` 快照永久保留。
+- `internal/contract` 按 `(type, type_version)` 维护 schema、校验与状态机分派。
+
 ## 信号字段
 
 | 字段 | 必填 | 说明 |
@@ -122,7 +134,8 @@ POST /contracts/{repeat_sell_contract_id}/signals
 
 - 契约类型枚举：基础 `buy` / `sell`；派生 `repeat_buy` / `repeat_sell`
 - 每类型的方向集合元数据 `directions`（`{buy}` / `{sell}`；组合类型可为 `{buy, sell}`）
-- 公共信封结构体，以及各类型专属参数结构体与 JSON 字段名
+- 公共信封结构体 + 各类型 `params` 结构体与 JSON 字段名（按 `(type, type_version)` 维护 schema）
+- 每类型当前 `type_version` 与历史版本 schema/校验/状态机分派（旧版冻结）
 - 严格 JSON 解码与参数校验（拒绝未知字段/类型不符/缺失/枚举错误，错误含字段路径）
 - 信号结构体（`kind`: `buy` / `sell`）
 - 契约/委托状态与事件常量
@@ -148,10 +161,11 @@ POST /contracts/{repeat_sell_contract_id}/signals
 | `valid_until` | 必填；RFC3339 带时区时间戳；解析后必须晚于创建时间 |
 | `price` | 必填对象；`mode` 枚举精确匹配：`limit` 必须且只能带正数 `limit_price`（最多 2 位小数）；`opponent` 必须带 `slippage`（`type: none` 不带值；`bps` 带 1–2000 的 `value`；`amount_cents` 带 1–1,000,000 的 `value`，单位分）；`market_protection` 不带额外参数 |
 | `cancel_after_seconds` | 可选；正整数（> 0） |
-| `max_count` | `repeat_*` 必填；正整数（≥ 1） |
-| `daily_max_count` | `repeat_*` 可选；正整数（≥ 1）；与 `max_count` 同时存在时必须 ≤ `max_count` |
-| `max_days` | `repeat_*` 可选；正整数（≥ 1） |
-| `inflight_policy` | `repeat_*` 可选；枚举 `reject` / `queue`；默认 `reject` |
+| `params` | 可选对象（`buy`/`sell` 省略或 `{}`）；按 `(type, type_version)` schema 严格校验；`repeat_*` 字段见下（错误路径如 `params.max_count`） |
+| `params.max_count` | `repeat_*` 必填；正整数（≥ 1） |
+| `params.daily_max_count` | `repeat_*` 可选；正整数（≥ 1）；与 `max_count` 同时存在时必须 ≤ `max_count` |
+| `params.max_days` | `repeat_*` 可选；正整数（≥ 1） |
+| `params.inflight_policy` | `repeat_*` 可选；枚举 `reject` / `queue`；默认 `reject` |
 | `signal_id` | 必填字符串；1–64 字符；仅 `[A-Za-z0-9._:-]` |
 | `kind` | 必填枚举：`buy` / `sell`；必须与契约当前可接受方向匹配（第一版匹配契约方向；多腿契约须匹配当前期望腿） |
 | `occurred_at` | 必填；RFC3339 带时区时间戳 |
@@ -160,15 +174,11 @@ POST /contracts/{repeat_sell_contract_id}/signals
 ## 创建幂等与内容指纹
 
 - 契约创建后参数不可修改；`client_contract_id` 在调用方内唯一、**永久唯一**（即使契约已结束也不能复用）。
-- 创建时先严格校验并归一成「有效契约」：套用默认值（`inflight_policy` 缺省 = `reject`）、时间归一为 UTC 固定精度、数字用整数/定点（价格用整数分，不用浮点）、字符串原样（大小写敏感、不 trim）、可选字段按固定 schema 形状序列化（缺省用 `null`）。
-- 指纹：对有效契约 JSON 按 **RFC 8785（JCS）** 生成 canonical 字节（库 `github.com/gowebpki/jcs`），再算 `SHA-256("pactum.contract.v1\\x00" || canonicalJSON)`（版本前缀域分隔）；存指纹与 `fingerprint_version`（可另存 canonical JSON 便于排查）。
+- 创建时先严格校验并归一成「有效契约」：按 `type` 解析当前 `type_version`、套用默认值（`inflight_policy` 缺省 = `reject`）、时间归一为 UTC 固定精度、数字用整数/定点（价格用整数分，不用浮点）、字符串原样（大小写敏感、不 trim）、可选字段按固定 schema 形状序列化（缺省用 `null`）。
+- 指纹：对**客户端提交字段（公共信封 + `params`）**的规范化 JSON 按 **RFC 8785（JCS）** 生成 canonical 字节（库 `github.com/gowebpki/jcs`），再算 `SHA-256("pactum.contract.v1\\x00" || canonicalJSON)`（版本前缀域分隔）；存指纹与 `fingerprint_version`（可另存 canonical JSON 便于排查）。指纹不含服务端解析的 `type_version`，类型升版本后重放同一请求仍返回原契约。
 - 数据库建唯一索引 `(caller_id, client_contract_id)`；冲突时读原契约比对指纹：
   - 指纹相同 → 幂等重放，返回原契约，不重复落库；
   - 指纹不同 → HTTP 409 `CONTRACT_ID_CONFLICT`，原契约不动。
 - 并发创建靠唯一索引 + 事务保证只落一份。
 - 要修改契约：先终止原契约，再用新的 `client_contract_id` 创建新契约。
 
-## 待定
-
-- 类型专属字段的建模方式：公共字段在外层、专属参数挂类型 payload，还是按类型分结构体。
-- 契约类型版本兼容方案。
