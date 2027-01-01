@@ -82,6 +82,7 @@ shutdown_timeout = "120s"
 cancel_retry_cooldown = "30s"
 worker_count = 4
 
+# 券商账户凭据（EMTL 用户名/密码、妙想 API Key）是用户数据，经 /v1/accounts 提交并按账户加密存库，不写入本配置或环境变量。
 [brokers.emtl]
 base_url = ""
 timeout = "30s"

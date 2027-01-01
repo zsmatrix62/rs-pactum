@@ -66,6 +66,7 @@ WantedBy=multi-user.target
 
 - **单一 TOML 配置文件 + 构建内嵌**：所有配置与密钥（DB DSN、加密/指纹密钥环、fuyao key、券商/数据源/HTTP/引擎/OCR 参数）统一放在一个 TOML 文件（源码树 `configs/pactum.toml`，已 `.gitignore`；示例 `configs/pactum.example.toml` 入库）。构建发布二进制使用 `scripts/build.sh configs/pactum.toml bin/pactum`：脚本把配置复制为 `internal/config/pactum.embedded.toml`（临时、gitignore），以 `-tags embedconfig` 编译并由 `//go:embed` 将配置嵌入二进制，构建结束后清理临时文件。运行时无需在宿主机放置 config/keys 文件。
 - **加载优先级**：显式 `--config <path>`（本地开发/测试/运维覆盖）> 内嵌配置（`embedconfig` 构建）> 默认 `/etc/pactum/config.toml`（未内嵌的普通构建）。**不读取任何配置环境变量覆盖**（`PACTUM_CONFIG`/`PACTUM_LOG_LEVEL`/`PACTUM_MASTER_KEYS_FILE`/`PACTUM_FINGERPRINT_KEYS_FILE`/`PACTUM_MASTER_KEY_*` 均已移除）；不使用 YAML；`mode: prod|dev` 默认 `prod`；配置不热加载，变更需重新构建/重启。TOML 解码严格（拒绝未知字段/重复键/非法语法）；文件加载时权限 ≤0640 且须为普通文件。内嵌配置不经过文件权限检查，因此二进制含密钥，必须 `0750 root:pactum` 并限制宿主机访问（`LimitCORE=0` 已在 systemd 单元中设置）。
+- **券商凭据不入配置**：EMTL 用户名/密码与妙想 API Key 均为**账户级用户数据**，只能通过 `POST /v1/accounts` 的 `credentials` 提交并按账户加密存入 `pctm_account_secrets`（与服务配置、环境变量完全分离）；TOML 中 `[brokers.*]` 只有地址/超时，严格解码不接受 `api_key` 等凭据字段，服务不持有固定账户或固定妙想 Key。
 - **密钥格式（TOML 内联）**：`[keys.encryption]` / `[keys.fingerprint]` 是 `key_id = "<base64(32 字节)>"` 表（`key_id` 1..32 `[a-z0-9_-]`、每个密钥恰 32B、无重复）；默认写入 key_id 由 `keys.encryption_default_key_id` / `keys.fingerprint_default_key_id` 指定且必须存在于对应密钥环；`keys.fuyao_api_key` 内联 Fuyao Key，缺/空启动与 `config check` 失败。密钥与 DSN 同文件，严禁把 `configs/pactum.toml` 提交或外传；不再使用独立密钥文件。
 - 关键配置清单（config 校验上下界/格式，非法 fail-fast）：
 

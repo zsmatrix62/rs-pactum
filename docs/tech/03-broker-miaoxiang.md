@@ -6,6 +6,7 @@
 
 - Go 版妙想模拟盘适配，协议/字段解析/状态映射/限频/缓存/撤单代码反查/历史过滤/成交合成对齐 `miaoxiang.rs`；对外仍实现 `broker.Broker` 的类型与能力。
 - 无会话：每个请求带 `apikey` 请求头；`Login` 调一次 `positions` 校验 Key（envelope 成功即通过）；无重登/无交互挑战/无 logout；`Renew` 仅重新校验 Key，不改 Key。
+- **Key 是账户级用户数据**：妙想 API Key 只能来自 `/v1/accounts` 创建/重开请求的 `credentials.api_key`，按账户加密存库（与 EMTL 用户名/密码一致）；不在 TOML/内嵌配置、环境变量、代码默认值或服务全局状态中固定，pactum 本身是不内置固定券商账户的中性服务。
 - 不迁移（接口/架构不需要）：`FileSerializer`、`ClientManager`、`QueryAbbrs`、交互登录挑战、logout、凭据落盘、`account_metrics`/标准资产信封、`query_funds_flow`、`cancel_all_orders`、`serde_json::Value` 透传、`block_on` 运行时、环境变量凭据回落；`intent_orders`/`uncertain_intents` 由 rs-pactum 引擎与 DB 状态机负责，不放进适配器。`order_codes` 仅作为撤单代码反查的内部缓存保留。
 - 强类型优先：业务层不出现 `any`/`map[string]any`；`Envelope[T]` 泛型；上游结构用命名类型（`CodeLike`/`MessageLike`/`IntLike`/`DecLike`/`StringLike`）；`Config` 注入 `Clock`（缓存 TTL、冷却/退避、`ObservedAt`、北京“今日”判定与测试）。
 
