@@ -741,7 +741,7 @@ func classifyLoginBody(body []byte) *Error {
 func (c *Client) loginWithDurationAttempts(ctx context.Context, username, password string, duration, maxAttempts int) (key string, err error) {
 	username = strings.TrimSpace(username)
 	if duration <= 0 {
-		duration = 180
+		duration = 1800
 	}
 	if maxAttempts <= 0 {
 		maxAttempts = 8
@@ -924,5 +924,5 @@ func (c *Client) LoginWithDuration(ctx context.Context, username, password strin
 }
 
 func (c *Client) Login(ctx context.Context, username, password string) (string, error) {
-	return c.LoginWithDuration(ctx, username, password, 180)
+	return c.LoginWithDuration(ctx, username, password, 1800)
 }

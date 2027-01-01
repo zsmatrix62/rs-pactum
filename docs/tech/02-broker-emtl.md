@@ -19,7 +19,7 @@
 | `security.go` | `security.rs` | 1:1 移植校验函数；补 `ParseSymbol`（`.SH` 且首位 `6`→`HA`；`.SZ` 且首位 `0/3`→`SA`；其它含 `.BJ`/不匹配→`InvalidInput`） |
 | `utils.go` | `utils.rs` | 1:1 移植 RSA PKCS#1 v1.5 加密、`FormatFloat`（整数值保留 `.0`，对齐 Rust Debug）、`IsTruthy`/`AsIntLike`/`RandomUnit`；去掉 `password_hash`；价格/金额解析用**精确十进制字符串→分**，不经浮点往返 |
 | `outcome.go` | `outcome.rs` | 1:1 移植 `OrderOutcome`、`CancelOutcome`、`FromResponse`、`NeedsDateLookup`、`FillDateFromOrders`（多候选行为见下） |
-| `captcha.go` | `captcha.rs` | `CaptchaSolver` 接口 + `FixedCodeSolver`/`UnavailableSolver` + sidecar 客户端（Unix socket/HTTP，见 `10-ocr.md`）；空/无效识别结果不提交券商按失败换图；solver 运行中不可用/超时返回 `CaptchaUnavailable`；未配置 solver 登录返回 `InvalidInput` 不重试 |
+| `captcha.go` | `captcha.rs` | `CaptchaSolver` 接口 + `FixedCodeSolver`/`UnavailableSolver`（内置 Go OCR 实现在 `internal/broker/emtl/ocr`，见 `10-ocr.md`）；空/无效识别结果不提交券商按失败换图；solver 运行中不可用/超时返回 `CaptchaUnavailable`；未配置 solver 登录返回 `InvalidInput` 不重试 |
 | `client.go` | `client.rs` | 逻辑 1:1 移植 `ClientConfig`/`EmtClient`；async/reqwest→同步方法带 `context.Context` + `net/http`；cookie jar 用 `net/http/cookiejar`；去掉环境变量回落与 `QueryAbbrs`；请求/登录/OCR 均有可配置 `ctx` 超时 |
 | `client_manager.go` | `client_manager.rs` | 纯内存 `map[accountKey]*Client` + 每用户互斥/epoch；无文件序列化；`Invalidate` 仅清内存 |
 | `models.go` | 新增 | 强类型上游行：`OrderRow`（`Wtrq/Wtbh/Wtsj/Zqdm/Mmlb/Wtsl/Wtzt/Cjsl/Cjjg/Cdbz...`）、`TradeRow`（`Wtrq/Wtbh/Zqdm/Cjbh/Cjsl/Cjjg/Cjsj/Cjsj2...`）、`AssetRow`、`PositionRow`；`Response[T]{Status,Message,Errcode,Count,Data []T}`；数字字符串用 `StringLike` 精确解析 |
@@ -37,20 +37,20 @@
 
 ## 登录、会话、重登、续期与 OCR
 
-- 登录流程同 `emtl-rs`：验证码图 → OCR → POST `/Login/AuthenticationSec`（`userId`、RSA base64 密码、`randNumber`、`identifyCode`、`duration=180`、`authCode=""`、`type="Z"` 等表单 + 头）→ GET `/Trade/Buy` 提取 `em_validatekey`；空 `validate_key` 判失败。
-- 登录重试：每次 Login 最多 8 个验证码换图周期、间隔可注入（默认 300ms）；**实际发往券商的 POST 次数受 `LoginRequest.MaxAttempts`（1..8，account 按剩余 N/M 预算截断）限制**。solver 未配置/`UnavailableSolver` → `InvalidInput`（`config_error`）；sidecar 超时/不可用/协议错/熔断 → 立即中止本次 Login，`CaptchaUnavailable`（`MaybeSent=false`，`LoginAttempts` 回报已实际提交次数）；图片无效/识别码为空或非法 → 不提交、换图且不耗登录预算，连续 3 次无效输出或 0 次提交耗尽周期 → `CaptchaUnavailable`；`Transport` 立即返回。
+- 登录流程基于 `emtl-rs`（登录表单 `duration` 采用线上页面选项值 1800）：验证码图 → OCR → POST `/Login/AuthenticationSec`（`userId`、RSA base64 密码、`randNumber`、`identifyCode`、`duration=1800`、`authCode=""`、`type="Z"` 等表单 + 头）→ GET `/Trade/Buy` 提取 `em_validatekey`；空 `validate_key` 判失败。
+- 登录重试：每次 Login 最多 8 个验证码换图周期、间隔可注入（默认 300ms）；**实际发往券商的 POST 次数受 `LoginRequest.MaxAttempts`（1..8，account 按剩余 N/M 预算截断）限制**。solver 未配置/`UnavailableSolver` → `InvalidInput`（`config_error`）；内置 Go solver 超时/取消/图片解码失败/推理失败（`ErrTransient`）→ 立即中止本次 Login，`CaptchaUnavailable`（`MaybeSent=false`，`LoginAttempts` 回报已实际提交次数）；图片无效/识别码为空或非法 → 不提交、换图且不耗登录预算，连续 3 次无效输出或 0 次提交耗尽周期 → `CaptchaUnavailable`；`Transport` 立即返回。
 - **`LoginFailed` 归类**：上游验证码错与密码错返回同一报文，**无法区分、不靠文案分类**；`LoginFailed` 统一映射为 `CaptchaFailed`（可退避重试）；EMTL 客户端每次尝试内部最多 8 次。`AuthFailed` 仅用于本地凭据缺失/非法等可明确判定情形；**所有真实发往券商的登录 POST 尝试**（每次验证码换图/密码尝试均计 1 次，`CaptchaFailed`/`LoginFailed` 合计）共享 `account` 的全局身份失败预算（见 `06-security.md`）：达 N 进入指数冷却，达硬上限 M 停止自动重试、置 `offline_reason=auth_failed` 并持久化硬锁，需下游重开更新凭据；适配器须在登录错误中通过 **`LoginAttempts` 回报实际提交次数**（内部循环不能只报 1 次总失败）。**solver 未配置/不可用/输出无效且未提交**不产生真实尝试，不计预算；运行中 solver 不可用走 `CaptchaUnavailable`/`solver_unavailable` 暂态退避，不得写成 `auth_failed` 或 `config_error`（未配置除外）。
-- 会话：服务端 `duration=180` 分钟；客户端不本地计时过期；`Status=-2`（会话过期）由适配器映射 `SessionExpired, MaybeSent=false` 上抛；**`account` 在账户锁内单飞 `LoginWithDuration`/`Renew` 后重试一次**（下单同样最多重发一次，因 `-2` 明确未受理；其他 `Transport`/`Decode`/HTTP 非 200 不重发）；第二次仍 `-2` 返回 `SessionExpired, MaybeSent=false`；**收到 `-2`/重登失败/认证失败时清空内存 `validate_key` 并同步 `account` 状态**；网络/超时/断连**不判会话失效、不删会话**。
+- 会话：登录表单 `duration=1800`（线上页面“3小时”选项值）；客户端不本地计时过期；`Status=-2`（会话过期）由适配器映射 `SessionExpired, MaybeSent=false` 上抛；**`account` 在账户锁内单飞 `LoginWithDuration`/`Renew` 后重试一次**（下单同样最多重发一次，因 `-2` 明确未受理；其他 `Transport`/`Decode`/HTTP 非 200 不重发）；第二次仍 `-2` 返回 `SessionExpired, MaybeSent=false`；**收到 `-2`/重登失败/认证失败时清空内存 `validate_key` 并同步 `account` 状态**；网络/超时/断连**不判会话失效、不删会话**。
 - `CheckSession`：是一次 **`QueryAssetAndPosition` 资产持仓查询**（非轻量探测），仅 `SessionExpired` 触发重登；`Transport`/`Api`/`Decode` 返回错误、保留会话、按退避重试。
-- **主动续期**：`account` 通过 `clock` 定时调用 `Renew`（默认间隔 2 小时 / 7200s，可配置，早于 180 分钟会话）；`Renew` 调 `CheckSession`，仅 `SessionExpired` 时用内存凭据 `LoginWithDuration(180)`；续期失败按上条处理（网络失败不判失效、不删会话、退避重试）；续期与业务调用都在 account 账户锁/单飞内，并受同一登录失败预算约束。
-- **OCR**：`CaptchaSolver.Solve(ctx, image []byte) (string, error)`；空识别结果按失败换图；`FixedCodeSolver` 供测试/固定码；默认部署方提供实现，不把重型 OCR 依赖编进二进制；详细实现单独讨论（`10-ocr.md`）。
+- **主动续期**：`account` 通过 `clock` 定时调用 `Renew`（默认间隔 2 小时 / 7200s，可配置，早于服务端会话有效期）；`Renew` 调 `CheckSession`，仅 `SessionExpired` 时用内存凭据 `LoginWithDuration(1800)`；续期失败按上条处理（网络失败不判失效、不删会话、退避重试）；续期与业务调用都在 account 账户锁/单飞内，并受同一登录失败预算约束。
+- **OCR**：`CaptchaSolver.Solve(ctx, image []byte) (string, error)`；空识别结果按失败换图；`FixedCodeSolver` 供测试/固定码；内置实现为进程内纯 Go OCR（`internal/broker/emtl/ocr`，嵌入裁剪模型，`ocr.mode=internal` 启用），不依赖 sidecar/CGO/ONNX Runtime；详细实现见 `10-ocr.md`。
 
 ## 适配器映射（`broker.Broker`）
 
 | Broker 方法 | emtl-rs 调用 | 映射要点 |
 |---|---|---|
 | `Login` | `Login(user, pass)` | `LoginRequest.Credential` 的 `Username`/`Password`（由 account 解密传入，仅内存/不日志）；按 `MaxAttempts` 截断实际 POST 次数；成功后 `SessionState{Status: online}`；错误按上分类并通过 `BrokerError.LoginAttempts` **回报实际提交次数**（供 account 计入预算/硬锁；未提交 solver 故障为 0 或仅已提交部分） |
-| `Renew` | `CheckSession`，必要时 `LoginWithDuration(180)` | `RenewRequest.MaxAttempts` 传给触发重登的内部循环并截断实际提交次数；同一内存凭据来源；`SessionState` 由 adapter/`account` 同步 |
+| `Renew` | `CheckSession`，必要时 `LoginWithDuration(1800)` | `RenewRequest.MaxAttempts` 传给触发重登的内部循环并截断实际提交次数；同一内存凭据来源；`SessionState` 由 adapter/`account` 同步 |
 | `SessionState` | 本地 `validate_key` 是否非空 | 不做网络探测；`OfflineReason/NextRetryAt` 由 `account` 维护 |
 | `Snapshot` | `QueryAssetAndPosition`（不用会吞错的 `UnifiedAssetsAndPositions`） | `Kyzj`→`CashCents`（可用资金；负值→`Decode`）；`Zqsl`→`TotalQty`；`Kysl` 优先、缺失回退 `Sssl`→`SellableQty`（clamp 到 Total）；**空持仓/零资金是合法值**；缺必填字段/格式错才 `Decode` |
 | `Orders` | 当日 `QueryOrders`；区间 `QueryHistoryOrders` | 见「查询与截断」 |

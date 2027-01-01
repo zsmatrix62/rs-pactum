@@ -76,3 +76,26 @@ func TestProdRejectsDevEnvKey(t *testing.T) {
 		t.Fatal("prod mode must reject env key")
 	}
 }
+
+func TestOCRConfig(t *testing.T) {
+	p := writeConfig(t, minimalYAML()+"ocr:\n  mode: internal\n  timeout: 5s\n")
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("internal ocr should load: %v", err)
+	}
+	if cfg.OCR.Mode != "internal" || cfg.OCR.Timeout.D().Seconds() != 5 {
+		t.Fatalf("unexpected ocr config: %+v", cfg.OCR)
+	}
+	p2 := writeConfig(t, minimalYAML()+"ocr:\n  mode: unix\n")
+	if _, err := Load(p2); err == nil {
+		t.Fatal("sidecar mode must be rejected")
+	}
+	p3 := writeConfig(t, minimalYAML()+"ocr:\n  mode: internal\n  socket: /tmp/x.sock\n")
+	if _, err := Load(p3); err == nil {
+		t.Fatal("removed sidecar field must be rejected")
+	}
+	p4 := writeConfig(t, minimalYAML()+"ocr:\n  mode: internal\n  timeout: 6s\n")
+	if _, err := Load(p4); err == nil {
+		t.Fatal("ocr timeout out of range must be rejected")
+	}
+}

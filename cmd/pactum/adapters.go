@@ -13,6 +13,7 @@ import (
 	"github.com/zsmatrix62/rs-pactum/internal/account"
 	"github.com/zsmatrix62/rs-pactum/internal/broker"
 	"github.com/zsmatrix62/rs-pactum/internal/broker/emtl"
+	"github.com/zsmatrix62/rs-pactum/internal/broker/emtl/ocr"
 	"github.com/zsmatrix62/rs-pactum/internal/broker/miaoxiang"
 	"github.com/zsmatrix62/rs-pactum/internal/clock"
 	"github.com/zsmatrix62/rs-pactum/internal/config"
@@ -21,20 +22,12 @@ import (
 
 func buildBrokerFactory(cfg *config.Config, clk clock.Clock) (account.Factory, error) {
 	var solver emtl.CaptchaSolver = emtl.UnavailableSolver{}
-	if cfg.OCR.Mode == "unix" || cfg.OCR.Mode == "http" {
-		token := ""
-		if cfg.OCR.TokenFile != "" {
-			v, err := config.ReadSecretFile(cfg.OCR.TokenFile)
-			if err != nil {
-				return nil, fmt.Errorf("read ocr token: %w", err)
-			}
-			token = v
+	if cfg.OCR.Mode == "internal" {
+		s, err := ocr.NewSolver()
+		if err != nil {
+			return nil, fmt.Errorf("init ocr solver: %w", err)
 		}
-		solver = emtl.NewSidecarSolver(emtl.SidecarConfig{
-			Socket: cfg.OCR.Socket, URL: cfg.OCR.URL, Token: token,
-			Timeout: cfg.OCR.Timeout.D(), MaxInflight: cfg.OCR.MaxInflight,
-			Now: clk.Now,
-		})
+		solver = s
 	}
 	emtlCfg := emtl.Config{
 		BaseURL:        cfg.Brokers.EMTL.BaseURL,

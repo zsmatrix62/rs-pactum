@@ -1,0 +1,18 @@
+Model provenance
+================
+
+This package embeds a converted subset of the ddddocr old classification model.
+
+Upstream: https://github.com/86maid/ddddocr
+Commit:   cc249cc4d79c6d609d808c540689f0187257a74f
+Files:    model/common_old.onnx, model/common_old.json
+License:  Apache-2.0 (per upstream README/LICENSE)
+
+Conversion script: scripts/convert_ddddocr_model.py
+Output: model.bin (blank + digits classifier only; original ONNX quantization
+metadata retained; CRC32 trailer)
+SHA-256: 14aa73c46a489af2939c7b010f16375affa417f4cb26bd56dad7f849cb7a454f
+
+Source model SHA-256 values:
+b8f2ad9cbc1f2e3922a6cb9459e30824e7e2467f3fb4fd61420640e34ea0bf68  common_old.onnx
+86f15a38b0e967add9abca516260fd8eb48db014a4c52258ed90c561ffe2b964  common_old.json

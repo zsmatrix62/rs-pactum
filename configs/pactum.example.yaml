@@ -85,11 +85,7 @@ data_sources:
 
 ocr:
   mode: off
-  socket: ""
-  url: ""
   timeout: 3s
-  token_file: ""
-  max_inflight: 2
 
 audit:
   max_bytes: 16384

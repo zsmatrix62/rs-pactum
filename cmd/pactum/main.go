@@ -21,6 +21,7 @@ import (
 
 	"github.com/zsmatrix62/rs-pactum/internal/account"
 	"github.com/zsmatrix62/rs-pactum/internal/api"
+	"github.com/zsmatrix62/rs-pactum/internal/broker/emtl/ocr"
 	"github.com/zsmatrix62/rs-pactum/internal/clock"
 	"github.com/zsmatrix62/rs-pactum/internal/config"
 	"github.com/zsmatrix62/rs-pactum/internal/contract"
@@ -117,9 +118,9 @@ func runConfigCheck(args []string) {
 		fmt.Fprintln(os.Stderr, "config check failed: fuyao api key:", err)
 		os.Exit(1)
 	}
-	if cfg.OCR.TokenFile != "" {
-		if _, err := config.ReadSecretFile(cfg.OCR.TokenFile); err != nil {
-			fmt.Fprintln(os.Stderr, "config check failed: ocr token:", err)
+	if cfg.OCR.Mode == "internal" {
+		if _, err := ocr.NewSolver(); err != nil {
+			fmt.Fprintln(os.Stderr, "config check failed: ocr model:", err)
 			os.Exit(1)
 		}
 	}

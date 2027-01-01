@@ -93,7 +93,7 @@
 - 行情 `tdx`；日历 `fuyao`；东财只负责交易账户协议。
 - 采纳：`has_client_order_id=false`、`odd_lot_sell_allowed`（妙想 `false` 拒绝零股卖出）、`cancel_is_async=true`、妙想 `order_reports_complete=false`。
 - 不采用：`price_modes` 限制（引擎算保护限价统一按限价提交，三模式都支持）、`requires_interactive_login`/`ManualOnly`（自动 OCR、无人值守）、Redshift 默认只读开关（账户类型决定真实下单）。
-- 验证码 OCR 技术实现已定稿：`CaptchaSolver` 接口不变，主二进制不编入重型 OCR 依赖，采用部署方独立 sidecar（Unix socket 优先/HTTP 可选）；未配置走 `config_error`，运行中不可用走 `solver_unavailable` 暂态退避，均不耗券商登录预算；只有真实提交到券商的尝试计数（详见 `tech/10-ocr.md`）。
+- 验证码 OCR 技术实现已定稿（2027-01-01 修订，取代 sidecar 方案）：`CaptchaSolver` 接口不变，采用进程内纯 Go OCR（嵌入 ddddocr 旧模型的裁剪权重，`ocr.mode: off|internal`，无 sidecar/CGO/ONNX Runtime/Python 依赖）；后续扩展只扩展 Go 实现并遵守同一适配器接口；未配置走 `config_error`，运行中不可用走 `solver_unavailable` 暂态退避，均不耗券商登录预算；只有真实提交到券商的尝试计数（详见 `tech/10-ocr.md`）。
 
 ## 验证
 

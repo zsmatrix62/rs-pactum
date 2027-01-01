@@ -139,12 +139,8 @@ type FuyaoConfig struct {
 }
 
 type OCRConfig struct {
-	Mode        string   `yaml:"mode"`
-	Socket      string   `yaml:"socket"`
-	URL         string   `yaml:"url"`
-	Timeout     Duration `yaml:"timeout"`
-	TokenFile   string   `yaml:"token_file"`
-	MaxInflight int      `yaml:"max_inflight"`
+	Mode    string   `yaml:"mode"`
+	Timeout Duration `yaml:"timeout"`
 }
 
 type AuditConfig struct {
@@ -207,7 +203,7 @@ func Default() *Config {
 			TDX:   TDXConfig{Timeout: Duration(5 * time.Second)},
 			Fuyao: FuyaoConfig{BaseURL: "https://fuyao.example", Timeout: Duration(10 * time.Second)},
 		},
-		OCR:   OCRConfig{Mode: "off", Timeout: Duration(3 * time.Second), MaxInflight: 2},
+		OCR:   OCRConfig{Mode: "off", Timeout: Duration(3 * time.Second)},
 		Audit: AuditConfig{MaxBytes: 16 * 1024},
 		Log:   LogConfig{Level: "info", Format: "json"},
 	}
@@ -332,20 +328,11 @@ func (c *Config) Validate() error {
 	if _, err := time.Parse("15:04", c.Engine.CalendarRefreshAt); err != nil || len(c.Engine.CalendarRefreshAt) != 5 {
 		return errors.New("engine.calendar_refresh_at must be HH:MM")
 	}
-	if c.OCR.Mode != "off" && c.OCR.Mode != "unix" && c.OCR.Mode != "http" {
-		return errors.New("ocr.mode must be off, unix, or http")
-	}
-	if c.OCR.Mode == "unix" && c.OCR.Socket == "" {
-		return errors.New("ocr.socket required for unix mode")
-	}
-	if c.OCR.Mode == "http" && c.OCR.URL == "" {
-		return errors.New("ocr.url required for http mode")
+	if c.OCR.Mode != "off" && c.OCR.Mode != "internal" {
+		return errors.New("ocr.mode must be off or internal")
 	}
 	if c.OCR.Timeout.D() < time.Second || c.OCR.Timeout.D() > 5*time.Second {
 		return errors.New("ocr.timeout must be 1s..5s")
-	}
-	if c.OCR.MaxInflight < 1 || c.OCR.MaxInflight > 4 {
-		return errors.New("ocr.max_inflight must be 1..4")
 	}
 	if c.Audit.MaxBytes <= 0 || c.Audit.MaxBytes > 1<<20 {
 		return errors.New("audit.max_bytes out of range")

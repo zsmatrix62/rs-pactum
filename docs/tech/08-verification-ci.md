@@ -69,7 +69,7 @@
 | 审计/安全/跨调用方 | `T-AUDIT-01..03`（I：快照字段/永久保留/拒绝凭据、16KB 截断必保与 truncated）、`T-SEC-CANARY-01..04`（U/I/A：日志/错误/审计/事件 canary、Authorization/密文/API Key）、`T-SEC-LIMIT-01`（I/A：429/Retry-After/可信代理）、`T-ISOLATION-01..02`（A/I：资源/过滤越权 404） |
 | 持久化约束 | `T-DB-01..04`（I：二进制排序规则、NULL 唯一、条件更新 0 行告警、启动顺序/扫描过期队列） |
 | CLI/运维 | `T-CLI-01..03`（U/I：`config check`/`migrate` 校验、`caller` 发放轮换、`rekey` CAS/幂等） |
-| OCR | `T-OCR-01..05`（U/I：sidecar fake 正常/空/非法/超时/5xx/熔断；未提交不计预算、`MaxAttempts` 截断不跨 N/M；`config_error`/`solver_unavailable` 区分；空输出/图片限制；canary 不含图/识别码；真实验证码不入库） |
+| OCR | `T-OCR-01..05`（U/I：内置 Go solver 5 张回归样本/并发/非法图片/取消；固定码登录正常、空/非 4 位/非法输出不提交且连续 3 次中止、`ErrTransient`/`ErrUnavailable` 分类；未提交不计预算、`MaxAttempts` 截断不跨 N/M；`config_error`/`solver_unavailable` 区分；图片大小/尺寸限制；cfg 严格校验；canary 不含图/识别码；testdata 无账户/会话数据） |
 
 ## CI 流水线（PR 必需门禁 + nightly/手动）
 

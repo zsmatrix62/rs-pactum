@@ -23,7 +23,7 @@ Copy `configs/pactum.example.yaml` to a private (0600) config file and fill in:
 - `db.dsn` (runtime DML account) and `db.migrate_dsn` (DDL migration account);
 - key files (0600, owned by the service user): `keys.encryption_file`, `keys.fingerprint_file`, `keys.fuyao_api_key_file`;
 - `brokers.emtl.base_url` / `brokers.miaoxiang.base_url` and `data_sources.tdx.base_url` as needed;
-- optional `ocr` sidecar configuration (see `docs/tech/10-ocr.md`).
+- optional built-in Go OCR (`ocr.mode: internal`, see `docs/tech/10-ocr.md`).
 
 All database tables use the `pctm_` prefix (including `pctm_schema_migrations`), so the database can be shared with other projects. The service reuses the database credentials from the operator's configuration; credentials are never committed.
 

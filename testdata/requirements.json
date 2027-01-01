@@ -70,7 +70,8 @@
       "tests": [
         "TestLoginMaxAttemptsTruncatesPostsAndSleeps",
         "TestLoginHTTP429And500",
-        "TestSidecarProtocolErrorsAndInvalidOutput",
+        "TestSolverFixtures",
+        "TestLoginSolverUnavailableAndTransient",
         "TestOrderOutcomeConflictingStatusRetcodeRejected",
         "TestOrdersMissingDataIsError",
         "TestTradesMissingDataIsError"

@@ -65,7 +65,7 @@ func TestLoginSuccessFormHeadersCookieAndNoCaptchaCookie(t *testing.T) {
 		t.Fatalf("login field order = %v, want %v", login.Order, wantOrder)
 	}
 	if login.Form["userId"] != "user1" || login.Form["identifyCode"] != "AB12" ||
-		login.Form["duration"] != "180" || login.Form["authCode"] != "" ||
+		login.Form["duration"] != "1800" || login.Form["authCode"] != "" ||
 		login.Form["type"] != "Z" || login.Form["secInfo"] != "" {
 		t.Fatalf("login form = %+v", login.Form)
 	}

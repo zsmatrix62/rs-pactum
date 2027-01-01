@@ -147,7 +147,7 @@ func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.Se
 		a.client.clearValidateKey()
 		return offline, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: err.Error()}
 	}
-	_, err := a.client.loginWithDurationAttempts(ctx, username, password, 180, clampMaxAttempts(req.MaxAttempts))
+	_, err := a.client.loginWithDurationAttempts(ctx, username, password, 1800, clampMaxAttempts(req.MaxAttempts))
 	if err != nil {
 		return offline, brokerError(err, false)
 	}
@@ -170,7 +170,7 @@ func (a *Adapter) Renew(ctx context.Context, req broker.RenewRequest) (broker.Se
 			RawSummary: "no credentials stored for re-login",
 		}
 	}
-	_, loginErr := a.client.loginWithDurationAttempts(ctx, username, password, 180, clampMaxAttempts(req.MaxAttempts))
+	_, loginErr := a.client.loginWithDurationAttempts(ctx, username, password, 1800, clampMaxAttempts(req.MaxAttempts))
 	if loginErr != nil {
 		return broker.SessionState{Status: broker.SessionOffline}, brokerError(loginErr, false)
 	}

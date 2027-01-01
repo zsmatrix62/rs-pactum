@@ -84,7 +84,7 @@ WantedBy=multi-user.target
 | `engine.submit_timeout` / `engine.*` | 提交 20s（`WithoutCancel`）；扫描 5s、unknown 只读核对 15s、盯单 1s、calendar 08:30/5m 退避、登录预算 N=5/M=20/冷却 1m–15m（硬锁持久化）、`pending_submit` 回收 60s、`Renew` 7200s |
 | `brokers` | `emtl.base_url`（默认 `https://jywg.18.cn`）/ `miaoxiang.base_url`（默认 `https://mkapi2.dfcfs.com/finskillshub`）与超时；不配置任何券商凭据 |
 | `data_sources` | `tdx` / `fuyao` 地址/超时；fuyao API Key 来自 `fuyao_api_key_file`（不进日志）；密钥缺失为配置错误启动拒绝；网络/401/5xx 为运行时日历 fail-closed |
-| `ocr` | `mode: off/unix/http`（默认 off）、`socket`（目录 0750/socket 0600）、`url`（回环 HTTP 或 HTTPS）、`timeout` 默认 3s（1–5s）、`token_file`（0600，远程 HTTPS 必填）、`max_inflight` 默认 2；sidecar 协议见 `10-ocr.md`；未配置/不可用允许启动（EMTL `config_error` 或 `solver_unavailable`，不耗预算；妙想不受影响） |
+| `ocr` | `mode: off|internal`（默认 off；internal 为进程内 Go OCR，模型内嵌无外部依赖）、`timeout` 默认 3s（1–5s）；旧 `socket/url/token_file/max_inflight` 字段已移除（严格 YAML）；详见 `10-ocr.md`；未配置/不可用允许启动（EMTL `config_error` 或 `solver_unavailable`，不耗预算；妙想不受影响） |
 | `audit` / `log` | 审计 16KB 上限；日志级别 info、JSON 到 stderr、时间 UTC |
 
 - `pactum config check`：默认**离线**校验：严格 YAML、必填/上下界、密钥与 fuyao 文件权限/内容、默认 key_id 存在、TLS 证书/私钥可解析、可信代理 CIDR、prod 拒绝 dev env key、DSN 格式；**`--online`** 额外连接 app/migrate DSN 做会话参数断言与最小权限探测（不执行 DDL/不迁移）。退出码 0/非 0，不打印密钥/DSN 密码。
@@ -103,7 +103,7 @@ WantedBy=multi-user.target
 
 - 服务默认只监听回环；**明文监听仅允许回环**。生产两种模式：① 同机反向代理（Caddy/Nginx）终止外部 TLS，反代→应用走回环明文；② 应用直配 TLS（可选 mTLS 客户端证书），或跨主机 LB/反代→应用经 TLS/mTLS 连接（代理再加密）。TLS 最低 1.2（推荐 1.3）；证书/私钥文件权限校验、到期告警；证书轮换由反代 reload 或应用维护窗口重启（应用不热加载）。
 - 反代透传 `X-Forwarded-For` 必须**覆盖**（不信任客户端值）；`http.trusted_proxies` 仅列反代/LB 地址段。服务解析算法：仅当直连对端 IP 在 trusted_proxies 中才读取 XFF，**自右向左跳过可信跳，取第一个非可信 IP 为客户端 IP**；全为可信回退直连对端；格式非法一律忽略该头。未配置 trusted_proxies 则完全忽略 XFF。反代访问日志不得记录 `Authorization`/body。
-- 防火墙/安全组仅开放反代→应用端口；MySQL 仅应用网段；出网白名单仅券商 API、tdx 行情、fuyao 日历、MySQL、NTP、备份目标、外部 OCR solver（若配置）、OS 更新源与所需 DNS。`/healthz`、`/readyz` 免鉴权/免限流，但**仅内网/管理口或反代 deny 暴露，不公网开放**；readyz 用缓存 DB 健康结果，不对每请求重查 DB，不暴露版本/密钥/账户信息。
+- 防火墙/安全组仅开放反代→应用端口；MySQL 仅应用网段；出网白名单仅券商 API、tdx 行情、fuyao 日历、MySQL、NTP、备份目标、OS 更新源与所需 DNS（OCR 为进程内实现，无额外外部依赖）。`/healthz`、`/readyz` 免鉴权/免限流，但**仅内网/管理口或反代 deny 暴露，不公网开放**；readyz 用缓存 DB 健康结果，不对每请求重查 DB，不暴露版本/密钥/账户信息。
 
 ## 数据库与迁移
 
@@ -128,7 +128,7 @@ WantedBy=multi-user.target
 
 - **日志**：生产 `slog` JSON 到 stderr，journald 采集；开发可文本。字段固定 `ts`(UTC ISO8601)/`level`/`msg`/`component`，按需 `request_id/caller_id/account_key/contract_id/order_id`；访问日志记 `method/path`(去敏感 query)/`status`/`duration_ms`/`caller_id`/`request_id`。禁止 body/header/Authorization/凭据/密文/会话/`validate_key`；`ReplaceAttr` 脱敏 + canary；DSN/连接错误在构造处脱敏（不输出密码/完整 DSN）。journald 持久化与限额/轮转由系统配置（`SystemMaxUse`、`RateLimitBurst` 等，注意限流可能丢日志）；应用不自行轮转。
 - **Metrics**：第一版不引入 Prometheus 依赖、不新增 `/metrics` 端点；用日志、`/readyz`、只读 SQL 与外部探针。未来若引入须鉴权且仅低基数指标（`http_requests_total{route,status}`、`orders_total{state}`、`unknown_orders`、`accounts_offline`、`job_last_success_timestamp{job}`、`audit_write_failures_total`）；`caller_id/account_key/contract_id/order_id/symbol` 只进日志不做标签。
-- **告警（触发源→阈值）**：进程退出/重启循环（systemd failures/3 次内）；`/readyz` 503 持续 ≥1m；DB 不可用/锁连接丢失/连接池耗尽（连接数 >80% 或连接失败日志）；连续登录失败/出现 `auth_failed`/硬锁；出现 `unknown` 委托（**>0 立即告警**）；NTP 偏移 >1s（chrony/chronyc tracking）；日历刷新失败/缺失；**OCR solver 连续失败/熔断 open >1m/`config_error` 出现/p95 >2s 持续 5m**；审计写失败或后台任务连续失败（>3× 周期）；磁盘/日志使用率 >80%；备份失败/备份年龄 >26h/binlog 归档滞后 >5m/证书到期 <14d；队列/事件积压持续增长。
+- **告警（触发源→阈值）**：进程退出/重启循环（systemd failures/3 次内）；`/readyz` 503 持续 ≥1m；DB 不可用/锁连接丢失/连接池耗尽（连接数 >80% 或连接失败日志）；连续登录失败/出现 `auth_failed`/硬锁；出现 `unknown` 委托（**>0 立即告警**）；NTP 偏移 >1s（chrony/chronyc tracking）；日历刷新失败/缺失；**OCR `config_error` 出现/连续 `solver_unavailable`/单次 solve 超时或 p95 >2s 持续 5m**；审计写失败或后台任务连续失败（>3× 周期）；磁盘/日志使用率 >80%；备份失败/备份年龄 >26h/binlog 归档滞后 >5m/证书到期 <14d；队列/事件积压持续增长。
 - 账户状态：`GET /v1/accounts/{account_key}` 返回 07 定义的 Account 对象（不含 `offline_reason`/预算/硬锁细节）；诊断用 journald、审计表、只读 SQL 查 `pctm_accounts`（含 `login_locked_at`）/`account_secrets(key_id,updated_at)`；**不新增暴露凭据/预算/密文的接口，不手工改库**。登录失败硬锁由显式重开凭据解除，运维不能绕过。
 - 时间：主机 UTC、MySQL `+00:00`、应用内嵌 tzdata；NTP/chrony 强制同步。发现偏移 >1s：先停流量或由调用方暂停契约 → 校正 NTP → 核对时间戳/委托状态后再恢复；不手工跳时/重放。
 
@@ -160,7 +160,7 @@ WantedBy=multi-user.target
 | 磁盘满/日志爆 | 磁盘/日志使用率 >80% | 查 journald `SystemMaxUse`/logrotate；不删 `audit_logs/events/fills` 等永久表；扩容/归档备份 |
 | 时钟漂移 | chrony 偏移 >1s 告警 | 停流量/让调用方暂停契约 → `chronyc tracking`/校时 → 核对时间戳与委托后再恢复；不手工跳时/重放 |
 | 券商认证失败/登录硬锁 | `auth_failed`、`accounts.login_locked_at` 非空 | **不重启试图绕过**（硬锁持久化）；下游用正确凭据显式重开（受冷却/限速）；不高频重登、不重发 `unknown`、不改库 |
-| OCR solver 未配置/运行中不可用 | 账户 `config_error`（未配置，不重试）或 `solver_unavailable`（暂态退避） | 未配置：配置 sidecar 后重启/重开；不可用：检查 sidecar 进程/Unix socket 权限/健康，等待退避自动恢复；不反复登录、不耗券商预算、不置硬锁 |
+| OCR 未配置/运行中不可用 | 账户 `config_error`（未配置，不重试）或 `solver_unavailable`（暂态退避） | 未配置：配置 `ocr.mode: internal` 后重启/重开；不可用：检查二进制内嵌模型/日志（CRC/推理错误/券商页面变更），等待退避自动恢复；不反复登录、不耗券商预算、不置硬锁 |
 | 日历刷新失败/缺失 | 刷新失败日志；创建/信号 503/拒绝 | 检查网络与 fuyao key（`fuyao_api_key_file`）；修复后等待刷新；fail-closed，不用记忆规则 |
 | `unknown` 委托堆积 | 事件/日志/只读查询 | 保持契约 `paused`，只读核对/唯一候选认领；0/多候选保持 unknown，保留审计；禁重发/试探撤单/改状态 |
 | 崩溃循环/锁被占用 | systemd 重启计数、退出码 75/78/1 | 收集日志定位；75 检查是否有另一实例/迁移；78 修配置/密钥/schema；不关闭校验绕过；必要时按发布回滚 |
@@ -171,5 +171,5 @@ WantedBy=multi-user.target
 ## 安全运维
 
 - 专用非 root 用户运行；密钥文件 pactum 属主/0600/普通文件/拒符号链接；生产密钥只走文件（env 仅 dev 且 prod 拒绝）；DB 账号最小权限并做负向验证；默认只监听回环，明文仅回环，非回环强制 TLS。
-- `pctm_audit_logs`/事件永久保留并纳入备份；NTP/chrony 同步；出网白名单（券商/行情/日历/DB/NTP/备份/OCR/更新源/DNS）；日志/审计/备份不含 Authorization、API Key、密文、会话；运维命令不打印密钥与 DSN 密码。
+- `pctm_audit_logs`/事件永久保留并纳入备份；NTP/chrony 同步；出网白名单（券商/行情/日历/DB/NTP/备份/更新源/DNS）；日志/审计/备份不含 Authorization、API Key、密文、会话；运维命令不打印密钥与 DSN 密码。
 - 密钥生成/轮换/备份恢复、调用方 Key 轮换建议双人复核并记录变更单；依赖升级小批次评审（`go mod verify`/`govulncheck`）后走备份、演练与发布窗口。
