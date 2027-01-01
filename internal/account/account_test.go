@@ -29,7 +29,7 @@ func makeKeyring(t *testing.T, id string) *account.Keyring {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	kr, err := account.ReadKeyFile(path, "PACTUM_MASTER_KEY_", "dev", id)
+	kr, err := account.ReadKeyFile(path, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestCipherRoundTripAndTamper(t *testing.T) {
 	if cands[0].Value == account.FingerprintCandidates(fp, contract.BrokerEMTL, "other")[0].Value {
 		t.Fatal("different identities must not collide")
 	}
-	if _, err := account.ReadKeyFile(filepath.Join(t.TempDir(), "none"), "", "dev", "x"); err == nil {
+	if _, err := account.ReadKeyFile(filepath.Join(t.TempDir(), "none"), "x"); err == nil {
 		t.Fatal("missing key file should fail")
 	}
 }
@@ -170,7 +170,7 @@ func TestReencryptAllCAS(t *testing.T) {
 	if err := os.WriteFile(oldPath, []byte("enc_old="+base64.StdEncoding.EncodeToString(oldKey[:])+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	oldKR, err := account.ReadKeyFile(oldPath, "", "dev", "enc_old")
+	oldKR, err := account.ReadKeyFile(oldPath, "enc_old")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestReencryptAllCAS(t *testing.T) {
 	if err := os.WriteFile(bothPath, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bothKR, err := account.ReadKeyFile(bothPath, "", "dev", "enc_new")
+	bothKR, err := account.ReadKeyFile(bothPath, "enc_new")
 	if err != nil {
 		t.Fatal(err)
 	}

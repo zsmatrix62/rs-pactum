@@ -170,11 +170,11 @@ func writeE2EKeyFiles(t *testing.T, dir string) (*account.Keyring, *account.Keyr
 	}
 	encPath := write("enc.keys", "enc_v1")
 	fpPath := write("fp.keys", "fp_v1")
-	enc, err := account.ReadKeyFile(encPath, "PACTUM_MASTER_KEY_", "dev", "enc_v1")
+	enc, err := account.ReadKeyFile(encPath, "enc_v1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp, err := account.ReadKeyFile(fpPath, "PACTUM_FINGERPRINT_KEY_", "dev", "fp_v1")
+	fp, err := account.ReadKeyFile(fpPath, "fp_v1")
 	if err != nil {
 		t.Fatal(err)
 	}

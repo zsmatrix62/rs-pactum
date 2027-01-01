@@ -23,7 +23,7 @@
   - `ErrTransient`：图片非法/解码失败、ctx 超时/取消、推理内部错误 → 适配器映射 `CaptchaUnavailable`（`solver_unavailable`）；
   - 其他 solver 错误（如测试注入的自定义错误）→ `ErrorKindCaptcha` → 适配器 `CaptchaFailed`（`emtl-rs` 的 `Error::Captcha` 语义）；
   - solver 返回错误时 Login 立即中止，不再换图重试（与 `emtl-rs` 一致）。
-- `ocr` 配置（全局一份，仅 EMTL 读取；不热加载，改配置需重启；严格 YAML，旧 `socket/url/token_file/max_inflight` 字段不再接受）：
+- `ocr` 配置（全局一份，仅 EMTL 读取；不热加载，改配置需重启；严格 TOML，旧 `socket/url/token_file/max_inflight` 字段不再接受）：
 
 | 配置项 | 默认/规则 |
 |---|---|

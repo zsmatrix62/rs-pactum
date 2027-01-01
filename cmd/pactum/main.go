@@ -89,11 +89,11 @@ func setupLogger(cfg *config.Config) *slog.Logger {
 }
 
 func loadKeyrings(cfg *config.Config) (*account.Keyring, *account.Keyring, error) {
-	enc, err := account.ReadKeyFile(cfg.Keys.EncryptionFile, "PACTUM_MASTER_KEY_", cfg.Mode, cfg.Keys.EncryptionDefaultKeyID)
+	enc, err := account.NewKeyring(cfg.Keys.Encryption, cfg.Keys.EncryptionDefaultKeyID)
 	if err != nil {
 		return nil, nil, err
 	}
-	fp, err := account.ReadKeyFile(cfg.Keys.FingerprintFile, "PACTUM_FINGERPRINT_KEY_", cfg.Mode, cfg.Keys.FingerprintDefaultKeyID)
+	fp, err := account.NewKeyring(cfg.Keys.Fingerprint, cfg.Keys.FingerprintDefaultKeyID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -112,10 +112,6 @@ func runConfigCheck(args []string) {
 	}
 	if _, _, err := loadKeyrings(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "config check failed:", err)
-		os.Exit(1)
-	}
-	if _, err := config.ReadSecretFile(cfg.Keys.FuyaoAPIKeyFile); err != nil {
-		fmt.Fprintln(os.Stderr, "config check failed: fuyao api key:", err)
 		os.Exit(1)
 	}
 	if cfg.OCR.Mode == "internal" {
@@ -322,9 +318,9 @@ func runServe(args []string) {
 		logger.Error("load keyrings failed", "error", err)
 		os.Exit(78)
 	}
-	fuyaoKey, err := config.ReadSecretFile(cfg.Keys.FuyaoAPIKeyFile)
-	if err != nil {
-		logger.Error("load fuyao key failed", "error", err)
+	fuyaoKey := strings.TrimSpace(cfg.Keys.FuyaoAPIKey)
+	if fuyaoKey == "" {
+		logger.Error("load fuyao key failed", "error", "empty keys.fuyao_api_key")
 		os.Exit(78)
 	}
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -33,7 +33,7 @@ func keyringForTest(t *testing.T, id string) *account.Keyring {
 	if err := os.WriteFile(p, []byte(id+"="+base64.StdEncoding.EncodeToString(k[:])+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	kr, err := account.ReadKeyFile(p, "PACTUM_MASTER_KEY_", "dev", id)
+	kr, err := account.ReadKeyFile(p, id)
 	if err != nil {
 		t.Fatal(err)
 	}

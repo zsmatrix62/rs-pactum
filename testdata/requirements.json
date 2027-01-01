@@ -108,9 +108,11 @@
       "title": "config check/migrate/single-instance deployment",
       "tests": [
         "TestLoadStrict",
-        "TestProdRejectsDevEnvKey",
+        "TestConfigIgnoresEnvOverrides",
         "TestConfigPermissionsTrailingAndCalendarTime",
-        "TestValidateMySQLDSNTLSModes"
+        "TestValidateMySQLDSNTLSModes",
+        "TestEmbeddedConfigPrecedence",
+        "TestOCRConfig"
       ]
     },
     {
@@ -173,7 +175,7 @@
       "title": "config strict decode/TLS/perms/pool/tx timeout",
       "tests": [
         "TestLoadStrict",
-        "TestProdRejectsDevEnvKey",
+        "TestConfigIgnoresEnvOverrides",
         "TestConfigPermissionsTrailingAndCalendarTime",
         "TestValidateMySQLDSNTLSModes"
       ]

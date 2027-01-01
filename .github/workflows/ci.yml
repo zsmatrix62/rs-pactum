@@ -44,6 +44,10 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go build -trimpath -ldflags "-s -w" ./...
+      - name: embedded config build check
+        run: |
+          scripts/build.sh configs/pactum.example.toml /tmp/pactum-embed
+          /tmp/pactum-embed config check
 
   unit:
     runs-on: ubuntu-latest
@@ -99,18 +103,19 @@ jobs:
       - name: migration dry-run
         run: |
           go build -o /tmp/pactum ./cmd/pactum
-          cat > /tmp/ci-config.yaml <<YAML
-          mode: prod
-          db:
-            dsn: "${PACTUM_TEST_MYSQL_DSN}"
-            migrate_dsn: "${PACTUM_TEST_MYSQL_DSN}"
-          keys:
-            encryption_file: /tmp/keys/master.keys
-            fingerprint_file: /tmp/keys/fingerprint.keys
-            encryption_default_key_id: enc_v1
-            fingerprint_default_key_id: fp_v1
-            fuyao_api_key_file: /tmp/keys/fuyao.key
-          YAML
-          chmod 600 /tmp/ci-config.yaml
-          mkdir -p /tmp/keys && printf 'enc_v1=%s\n' "$(head -c32 /dev/urandom | base64 -w0)" > /tmp/keys/master.keys && printf 'fp_v1=%s\n' "$(head -c32 /dev/urandom | base64 -w0)" > /tmp/keys/fingerprint.keys && printf 'dummy\n' > /tmp/keys/fuyao.key && chmod 600 /tmp/keys/*
-          /tmp/pactum migrate --config /tmp/ci-config.yaml --dry-run
+          cat > /tmp/ci-config.toml <<TOML
+          mode = "prod"
+          [db]
+          dsn = "${PACTUM_TEST_MYSQL_DSN}"
+          migrate_dsn = "${PACTUM_TEST_MYSQL_DSN}"
+          [keys]
+          encryption_default_key_id = "enc_v1"
+          fingerprint_default_key_id = "fp_v1"
+          fuyao_api_key = "dummy"
+          [keys.encryption]
+          enc_v1 = "$(head -c32 /dev/urandom | base64 -w0)"
+          [keys.fingerprint]
+          fp_v1 = "$(head -c32 /dev/urandom | base64 -w0)"
+          TOML
+          chmod 600 /tmp/ci-config.toml
+          /tmp/pactum migrate --config /tmp/ci-config.toml --dry-run

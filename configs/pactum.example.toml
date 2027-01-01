@@ -1,0 +1,110 @@
+# Pactum single-file configuration example (TOML).
+# Copy to configs/pactum.toml (gitignored) and fill real values;
+# scripts/build.sh embeds configs/pactum.toml into the pactum binary.
+
+mode = "prod"
+
+[db]
+dsn = "user:password@tcp(mysql-host:3306)/pactum?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4&tls=true"
+migrate_dsn = "migrate_user:password@tcp(mysql-host:3306)/pactum?parseTime=true&loc=UTC&clientFoundRows=true&charset=utf8mb4&tls=true"
+allow_plaintext_remote = false
+tx_timeout = "10s"
+
+[db.pool]
+max_open = 20
+max_idle = 10
+conn_max_lifetime = "5m"
+conn_max_idle_time = "1m"
+
+[keys]
+encryption_default_key_id = "enc_v1"
+fingerprint_default_key_id = "fp_v1"
+fuyao_api_key = "replace-with-fuyao-api-key"
+
+[keys.encryption]
+# base64 of exactly 32 bytes; rotation adds new key_id entries
+enc_v1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+[keys.fingerprint]
+# base64 of exactly 32 bytes; keep historical ids (only append)
+fp_v1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+[http]
+listen = "127.0.0.1:8080"
+trusted_proxies = []
+
+[http.tls]
+enabled = false
+cert_file = ""
+key_file = ""
+min_version = "1.2"
+client_ca_file = ""
+
+[http.limits]
+body_bytes = 1048576
+header_bytes = 65536
+read_header_timeout = "10s"
+read_timeout = "15s"
+write_timeout = "90s"
+idle_timeout = "60s"
+
+[http.route_timeouts]
+default = "15s"
+login = "60s"
+signal = "30s"
+
+[http.rate_limit]
+caller_per_minute = 60
+caller_burst = 20
+events_per_minute = 600
+events_burst = 100
+login_per_minute = 20
+login_burst = 5
+table_capacity = 10000
+table_idle_ttl = "15m"
+ip_per_minute = 600
+ip_burst = 120
+
+[engine]
+submit_timeout = "20s"
+scan_interval = "5s"
+unknown_poll_interval = "15s"
+order_poll_interval = "1s"
+pending_submit_timeout = "60s"
+calendar_refresh_at = "08:30"
+calendar_retry = "5m"
+renew_interval = "7200s"
+login_fail_threshold = 5
+login_hard_limit = 20
+login_cooldown_base = "1m"
+login_cooldown_max = "15m"
+shutdown_timeout = "120s"
+cancel_retry_cooldown = "30s"
+worker_count = 4
+
+[brokers.emtl]
+base_url = ""
+timeout = "30s"
+
+[brokers.miaoxiang]
+base_url = "https://mkapi2.dfcfs.com/finskillshub"
+timeout = "10s"
+
+[data_sources.tdx]
+base_url = "tcp://finance-host:7709"
+timeout = "5s"
+
+[data_sources.fuyao]
+base_url = "https://fuyao.example"
+timeout = "10s"
+
+[ocr]
+mode = "off"
+timeout = "3s"
+
+[audit]
+max_bytes = 16384
+
+[log]
+level = "info"
+format = "json"

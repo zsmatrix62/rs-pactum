@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 )
@@ -30,8 +31,42 @@ func (k *Keyring) IDs() []string {
 	return out
 }
 
-func ReadKeyFile(path, envPrefix, mode, defaultKeyID string) (*Keyring, error) {
+// NewKeyring builds a keyring from inline TOML config key entries.
+func NewKeyring(entries map[string]string, defaultKeyID string) (*Keyring, error) {
 	kr := &Keyring{keys: make(map[string][32]byte), defaultID: defaultKeyID}
+	ids := make([]string, 0, len(entries))
+	for id := range entries {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if !keyIDPattern.MatchString(id) {
+			return nil, fmt.Errorf("invalid key_id %q", id)
+		}
+		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(entries[id]))
+		if err != nil || len(key) != 32 {
+			return nil, fmt.Errorf("key %q must be base64 of 32 bytes", id)
+		}
+		var k [32]byte
+		copy(k[:], key)
+		kr.keys[id] = k
+		kr.order = append(kr.order, id)
+	}
+	if len(kr.keys) == 0 {
+		return nil, errors.New("keyring has no keys")
+	}
+	if defaultKeyID == "" {
+		defaultKeyID = kr.order[len(kr.order)-1]
+	}
+	if _, ok := kr.keys[defaultKeyID]; !ok {
+		return nil, fmt.Errorf("default key_id %q not in keyring", defaultKeyID)
+	}
+	kr.defaultID = defaultKeyID
+	return kr, nil
+}
+
+// ReadKeyFile loads a keyring from a key=base64 file (used by tests and local tooling).
+func ReadKeyFile(path, defaultKeyID string) (*Keyring, error) {
 	if path == "" {
 		return nil, errors.New("key file path is empty")
 	}
@@ -53,6 +88,7 @@ func ReadKeyFile(path, envPrefix, mode, defaultKeyID string) (*Keyring, error) {
 	if euid := os.Geteuid(); int(st.Sys().(*syscall.Stat_t).Uid) != euid {
 		return nil, fmt.Errorf("key file %s must be owned by running user", path)
 	}
+	entries := make(map[string]string)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -61,61 +97,21 @@ func ReadKeyFile(path, envPrefix, mode, defaultKeyID string) (*Keyring, error) {
 		}
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid key file line")
+			return nil, errors.New("invalid key file line")
 		}
 		id := strings.TrimSpace(parts[0])
-		if !keyIDPattern.MatchString(id) {
-			return nil, fmt.Errorf("invalid key_id %q", id)
-		}
-		if _, dup := kr.keys[id]; dup {
+		if _, dup := entries[id]; dup {
 			return nil, fmt.Errorf("duplicate key_id %q", id)
 		}
-		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(parts[1]))
-		if err != nil || len(key) != 32 {
-			return nil, fmt.Errorf("key %q must be base64 of 32 bytes", id)
-		}
-		var k [32]byte
-		copy(k[:], key)
-		kr.keys[id] = k
-		kr.order = append(kr.order, id)
+		entries[id] = strings.TrimSpace(parts[1])
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
-	if mode == "dev" && envPrefix != "" {
-		for _, kv := range os.Environ() {
-			parts := strings.SplitN(kv, "=", 2)
-			if len(parts) != 2 || !strings.HasPrefix(parts[0], envPrefix) {
-				continue
-			}
-			id := strings.TrimPrefix(parts[0], envPrefix)
-			if !regexp.MustCompile(`^[a-z0-9_]+$`).MatchString(id) {
-				return nil, fmt.Errorf("invalid dev env key_id %q", id)
-			}
-			key, err := base64.StdEncoding.DecodeString(parts[1])
-			if err != nil || len(key) != 32 {
-				return nil, fmt.Errorf("dev env key %q must be base64 of 32 bytes", id)
-			}
-			if _, dup := kr.keys[id]; dup {
-				return nil, fmt.Errorf("duplicate key_id %q", id)
-			}
-			var k [32]byte
-			copy(k[:], key)
-			kr.keys[id] = k
-			kr.order = append(kr.order, id)
-		}
-	}
-	if len(kr.keys) == 0 {
+	if len(entries) == 0 {
 		return nil, fmt.Errorf("keyring %s has no keys", path)
 	}
-	if defaultKeyID == "" {
-		defaultKeyID = kr.order[len(kr.order)-1]
-	}
-	if _, ok := kr.keys[defaultKeyID]; !ok {
-		return nil, fmt.Errorf("default key_id %q not in keyring", defaultKeyID)
-	}
-	kr.defaultID = defaultKeyID
-	return kr, nil
+	return NewKeyring(entries, defaultKeyID)
 }
 
 func GenerateKey() (string, error) {

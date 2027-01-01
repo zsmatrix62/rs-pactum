@@ -31,11 +31,11 @@ func TestCanaryNoCredentialLeak(t *testing.T) {
 	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
 	clk := clock.NewFake(now)
 	dir := t.TempDir()
-	enc, err := account.ReadKeyFile(writeKeyFile(t, dir, "m.keys", "enc_v1"), "PACTUM_MASTER_KEY_", "dev", "enc_v1")
+	enc, err := account.ReadKeyFile(writeKeyFile(t, dir, "m.keys", "enc_v1"), "enc_v1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp, err := account.ReadKeyFile(writeKeyFile(t, dir, "f.keys", "fp_v1"), "PACTUM_FINGERPRINT_KEY_", "dev", "fp_v1")
+	fp, err := account.ReadKeyFile(writeKeyFile(t, dir, "f.keys", "fp_v1"), "fp_v1")
 	if err != nil {
 		t.Fatal(err)
 	}

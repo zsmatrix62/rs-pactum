@@ -13,14 +13,14 @@
 - 目录约定：
 
 ```
-/usr/local/bin/pactum
-/etc/pactum/config.yaml            # 0640 root:pactum（含 DSN，不对外可读；严格 YAML）
-/etc/pactum/keys/master.keys       # 0600 pactum:pactum，凭据加密密钥环
-/etc/pactum/keys/fingerprint.keys  # 0600 pactum:pactum，身份指纹密钥环（只增不删）
-/etc/pactum/keys/fuyao.key         # 0600 pactum:pactum，fuyao API Key（可选路径配置）
+/usr/local/bin/pactum              # 0750 root:pactum；内嵌单一 TOML 配置与密钥，运行时无需外部配置文件
 /run/pactum/serve.lock             # RuntimeDirectory=pactum；flock 本地盘锁
 /var/lib/pactum/                   # StateDirectory=pactum（0750），当前无业务状态
 /var/log/pactum/                   # 可选；默认日志走 stderr/journald
+
+# 构建机（非运行机）：
+configs/pactum.toml                # 0600；已 gitignore 的真实单一 TOML 配置/密钥；由 scripts/build.sh 内嵌后不必分发
+configs/pactum.example.toml        # 入库示例（占位值）
 ```
 
 - systemd 单元要点（示例，权限/路径按环境调整）：
@@ -38,7 +38,7 @@ Type=simple
 User=pactum
 Group=pactum
 UMask=0027
-ExecStart=/usr/local/bin/pactum serve --config /etc/pactum/config.yaml
+ExecStart=/usr/local/bin/pactum serve
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=75 78
@@ -64,17 +64,18 @@ WantedBy=multi-user.target
 
 ## 配置管理
 
-- **YAML 配置文件为主**（严格解码，拒绝未知字段/重复键/尾随数据；`--config` 或 `PACTUM_CONFIG`，默认 `/etc/pactum/config.yaml`，权限 ≤0640）。`mode: prod|dev` 默认 `prod`；env 仅允许：`PACTUM_CONFIG`、`PACTUM_LOG_LEVEL`、密钥文件路径 `PACTUM_MASTER_KEYS_FILE` / `PACTUM_FINGERPRINT_KEYS_FILE`，以及**仅 `mode=dev`** 的 `PACTUM_MASTER_KEY_<keyid>`（`keyid` 仅 `[a-z0-9_]+`；`mode=prod` 检测到即拒绝启动）。其余配置走 YAML，**不热加载**，变更需重启。
-- **密钥文件格式**：每行 `key_id=<base64(32 字节)>`（忽略空行/可 `#` 注释）；主密钥/指纹密钥/fuyao key 分文件，不混用。启动与 `config check` 以 `O_NOFOLLOW` 打开后对**同一 fd fstat** 校验（防 TOCTOU）：普通文件、属主 = 运行用户 euid（不以 root 运行时拒绝 root 属主；root 仅用于交付后 chown 给 pactum）、权限 ≤0600、组/其他无权限；`key_id` 1..32 `[a-z0-9_-]`、无重复、每个恰 32B。默认写入 key_id 由 `keys.encryption_default_key_id` / `keys.fingerprint_default_key_id` 指定且必须存在于对应密钥环。
+- **单一 TOML 配置文件 + 构建内嵌**：所有配置与密钥（DB DSN、加密/指纹密钥环、fuyao key、券商/数据源/HTTP/引擎/OCR 参数）统一放在一个 TOML 文件（源码树 `configs/pactum.toml`，已 `.gitignore`；示例 `configs/pactum.example.toml` 入库）。构建发布二进制使用 `scripts/build.sh configs/pactum.toml bin/pactum`：脚本把配置复制为 `internal/config/pactum.embedded.toml`（临时、gitignore），以 `-tags embedconfig` 编译并由 `//go:embed` 将配置嵌入二进制，构建结束后清理临时文件。运行时无需在宿主机放置 config/keys 文件。
+- **加载优先级**：显式 `--config <path>`（本地开发/测试/运维覆盖）> 内嵌配置（`embedconfig` 构建）> 默认 `/etc/pactum/config.toml`（未内嵌的普通构建）。**不读取任何配置环境变量覆盖**（`PACTUM_CONFIG`/`PACTUM_LOG_LEVEL`/`PACTUM_MASTER_KEYS_FILE`/`PACTUM_FINGERPRINT_KEYS_FILE`/`PACTUM_MASTER_KEY_*` 均已移除）；不使用 YAML；`mode: prod|dev` 默认 `prod`；配置不热加载，变更需重新构建/重启。TOML 解码严格（拒绝未知字段/重复键/非法语法）；文件加载时权限 ≤0640 且须为普通文件。内嵌配置不经过文件权限检查，因此二进制含密钥，必须 `0750 root:pactum` 并限制宿主机访问（`LimitCORE=0` 已在 systemd 单元中设置）。
+- **密钥格式（TOML 内联）**：`[keys.encryption]` / `[keys.fingerprint]` 是 `key_id = "<base64(32 字节)>"` 表（`key_id` 1..32 `[a-z0-9_-]`、每个密钥恰 32B、无重复）；默认写入 key_id 由 `keys.encryption_default_key_id` / `keys.fingerprint_default_key_id` 指定且必须存在于对应密钥环；`keys.fuyao_api_key` 内联 Fuyao Key，缺/空启动与 `config check` 失败。密钥与 DSN 同文件，严禁把 `configs/pactum.toml` 提交或外传；不再使用独立密钥文件。
 - 关键配置清单（config 校验上下界/格式，非法 fail-fast）：
 
 | 配置项 | 默认/要求 |
 |---|---|
-| `mode` | `prod`（默认）/ `dev`；dev 仅本地开发/测试，允许 dev env key |
+| `mode` | `prod`（默认）/ `dev`；dev 仅本地开发/测试，不启用任何 env key 覆盖 |
 | `db.dsn` | 必填（DML 运行账号）；参数须含 `parseTime=true&loc=UTC&clientFoundRows=true`、禁用多语句；跨主机默认强制 TLS 并校验证书（异常受控环境需显式 `db.allow_plaintext_remote=true`，默认 false，须审计记录） |
 | `db.migrate_dsn` | `migrate` 专用 DDL 账号；`serve` 不读取/不使用；`config check --online` 分别校验两个 DSN 会话参数；不打印密码 |
 | `db.tx_timeout` / `db.pool` | 事务 10s（> lock wait 5s）；`MaxOpen=20/MaxIdle=10/Lifetime=5m/IdleTime=1m`（05） |
-| `keys.encryption_file` / `fingerprint_file` / `fuyao_api_key_file` | 默认上述路径，加密/指纹文件路径可被对应 `PACTUM_*_KEYS_FILE` 覆盖；fuyao key 文件缺/不可读/权限错 → 启动与 `config check` 失败 |
+| `keys.encryption` / `keys.fingerprint` / `keys.fuyao_api_key` | 全部内联在 TOML；`[keys.encryption]`/`[keys.fingerprint]` 为多版本 key_id 表，默认 key_id 必须存在；缺/空/非 32B base64 启动与 `config check` 失败 |
 | `http.listen` | `127.0.0.1:8080`；**明文监听仅回环**；非回环必须 `http.tls.enabled=true` |
 | `http.tls` | `enabled`、`cert_file`、`key_file`、`min_version` 默认 TLS1.2（推荐 1.3）、可选 `client_ca_file`（mTLS）；证书/私钥文件校验权限与有效期 |
 | `http.trusted_proxies` | CIDR 列表，默认空（忽略 `X-Forwarded-For`）；同机反代接回环时列 `127.0.0.1/::1`；跨主机反代→应用必须 TLS/mTLS |
@@ -83,11 +84,11 @@ WantedBy=multi-user.target
 | `http.rate_limit` | 调用方 60 req/min burst 20；events 桶 600 req/min；IP/登录桶可配；内存表容量默认 10k + TTL（06） |
 | `engine.submit_timeout` / `engine.*` | 提交 20s（`WithoutCancel`）；扫描 5s、unknown 只读核对 15s、盯单 1s、calendar 08:30/5m 退避、登录预算 N=5/M=20/冷却 1m–15m（硬锁持久化）、`pending_submit` 回收 60s、`Renew` 7200s |
 | `brokers` | `emtl.base_url`（默认 `https://jywg.18.cn`）/ `miaoxiang.base_url`（默认 `https://mkapi2.dfcfs.com/finskillshub`）与超时；不配置任何券商凭据 |
-| `data_sources` | `tdx` / `fuyao` 地址/超时；fuyao API Key 来自 `fuyao_api_key_file`（不进日志）；密钥缺失为配置错误启动拒绝；网络/401/5xx 为运行时日历 fail-closed |
-| `ocr` | `mode: off|internal`（默认 off；internal 为进程内 Go OCR，模型内嵌无外部依赖）、`timeout` 默认 3s（1–5s）；旧 `socket/url/token_file/max_inflight` 字段已移除（严格 YAML）；详见 `10-ocr.md`；未配置/不可用允许启动（EMTL `config_error` 或 `solver_unavailable`，不耗预算；妙想不受影响） |
+| `data_sources` | `tdx` / `fuyao` 地址/超时；fuyao API Key 来自 `keys.fuyao_api_key`（不进日志）；密钥缺失为配置错误启动拒绝；网络/401/5xx 为运行时日历 fail-closed |
+| `ocr` | `mode: off|internal`（默认 off；internal 为进程内 Go OCR，模型内嵌无外部依赖）、`timeout` 默认 3s（1–5s）；旧 `socket/url/token_file/max_inflight` 字段已移除（严格 TOML）；详见 `10-ocr.md`；未配置/不可用允许启动（EMTL `config_error` 或 `solver_unavailable`，不耗预算；妙想不受影响） |
 | `audit` / `log` | 审计 16KB 上限；日志级别 info、JSON 到 stderr、时间 UTC |
 
-- `pactum config check`：默认**离线**校验：严格 YAML、必填/上下界、密钥与 fuyao 文件权限/内容、默认 key_id 存在、TLS 证书/私钥可解析、可信代理 CIDR、prod 拒绝 dev env key、DSN 格式；**`--online`** 额外连接 app/migrate DSN 做会话参数断言与最小权限探测（不执行 DDL/不迁移）。退出码 0/非 0，不打印密钥/DSN 密码。
+- `pactum config check`：默认**离线**校验：严格 TOML、必填/上下界、内联密钥环 base64/默认 key_id 存在、fuyao key 非空、TLS 证书/私钥可解析、可信代理 CIDR、DSN 格式；**`--online`** 额外连接 app/migrate DSN 做会话参数断言与最小权限探测（不执行 DDL/不迁移）。退出码 0/非 0，不打印密钥/DSN 密码。
 
 ## 启动、停止与单实例锁
 
@@ -119,10 +120,10 @@ WantedBy=multi-user.target
 
 ## 密钥与凭据运维
 
-- 密钥文件不随库备份、不入库/日志；加密/指纹/fuyao key 分开文件与权限管理；**加密密钥与指纹密钥分开备份、离线加密保管**；指纹密钥**只增不删**（历史指纹查重依赖，06）。
-- **初始生成/交付**：在受控主机用 `openssl rand -base64 32` 或等价 CSPRNG 生成；写入 `key_id=<base64>` 临时文件，`install -o pactum -g pactum -m 0600` 原子落到目标路径；经离线/密钥管理系统交付，不经聊天/邮件/工单明文/命令行参数；运行 `pactum config check` 并做解密演练；备份单独加密保存并测试恢复解密。
+- 密钥与 DSN 统一保存在 gitignored 的 `configs/pactum.toml`（构建时内嵌二进制）；不随库备份、不入库/日志；**加密密钥与指纹密钥分开管理、离线加密备份**；指纹密钥**只增不删**（历史指纹查重依赖，06）。二进制含密钥，必须 `0750 root:pactum` 且限制宿主访问；旧密钥文件/环境变量方案不再使用。
+- **初始生成/交付**：在受控主机构建 `configs/pactum.toml`（权限 0600），用 `openssl rand -base64 32` 或等价 CSPRNG 生成新 key 写入 `[keys.encryption]`/`[keys.fingerprint]`；经离线/密钥管理系统交付，不经聊天/邮件/工单明文/命令行参数；运行 `scripts/build.sh configs/pactum.toml bin/pactum`、`pactum config check` 并做解密演练；配置/二进制单独加密备份并测试恢复解密。
 - 加密密钥轮换：加新 key + 设 `keys.encryption_default_key_id` → 排空/维护窗口**重启加载** → `pactum rekey --from old --to new`（密文 CAS、幂等可在线）→ 确认旧 key_id 行数=0 → **自最后一份含旧密文备份起**超过最长备份保留期（日备/周备取最大，如 8 周）+ 恢复演练周期 → 才移除旧 key 并重启。
-- `pactum caller`：创建/轮换 API Key，仅在受控终端一次性展示，不写日志/历史/审计；单 key 原子替换（切换瞬间在途请求可能 401）；记录不含 Key 的审计。`rekey` 运行中可执行；改配置/密钥文件需维护窗口重启；删除/重建/轮换密钥建议双人复核；不手工改密文/事件/审计表。
+- `pactum caller`：创建/轮换 API Key，仅在受控终端一次性展示，不写日志/历史/审计；单 key 原子替换（切换瞬间在途请求可能 401）；记录不含 Key 的审计。`rekey` 运行中可执行；改配置/密钥并重新构建内嵌二进制后需维护窗口重启；删除/重建/轮换密钥建议双人复核；不手工改密文/事件/审计表。
 
 ## 可观测性
 
@@ -145,7 +146,7 @@ WantedBy=multi-user.target
 
 - **备份配置**：应用库开启 binlog（`log_bin`、`binlog_format=ROW`，保留至少覆盖全量间隔+余量，如 `binlog_expire_logs_seconds` ≥14 天），**binlog 持续异地归档**并监控归档失败/滞后；备份账号用 `--defaults-extra-file=/etc/pactum/backup.cnf`（0600，禁止命令行 `-p`）：
   `mysqldump --defaults-extra-file=/etc/pactum/backup.cnf --single-transaction --source-data=2 --set-gtid-purged=OFF --databases pactum > pactum_full.sql`；`--source-data=2` 记录 binlog 文件/位点（或备份前 `SHOW MASTER STATUS`）。
-- **范围/保留**：全表（含 `pctm_schema_migrations`、`pctm_accounts`、`pctm_account_secrets`、契约/方向/委托/成交/信号/事件/审计/日历）；每日全量保留 14 天 + 每周周备 8 周；备份加密后异地存放；**密钥文件独立加密备份、与库备份分开保管**；监控备份失败/年龄/binlog 归档延迟。
+- **范围/保留**：全表（含 `pctm_schema_migrations`、`pctm_accounts`、`pctm_account_secrets`、契约/方向/委托/成交/信号/事件/审计/日历）；每日全量保留 14 天 + 每周周备 8 周；备份加密后异地存放；**含密钥的配置/内嵌二进制独立加密备份、与库备份分开保管**；监控备份失败/年龄/binlog 归档延迟。
 - **目标**：RPO ≤5 分钟（依赖 binlog 归档滞后 ≤5m；若未部署 binlog 归档则明确 RPO=24h）；RTO 1–2 小时。
 - **恢复步骤**：停应用 → 恢复最近全量备份 → 用 `mysqlbinlog --start-position=<全量位点> --stop-datetime=<目标时间>` 回放 binlog（PITR）→ 校验 `pctm_schema_migrations` 全部 checksum、每表行数及无外键引用一致性（accounts↔account_secrets 一一对应；contracts→accounts；contract_directions→contracts；orders→contracts/accounts；signals→contracts；fills→orders；events/audit 关键 ID 可回查）→ 部署匹配二进制 → 启动并核对账户、在途委托、事件、审计、队列、`unknown` 收敛。
 - **密钥保留**：旧加密 key 自最后一份含旧密文备份起保留 ≥ 最长备份保留期（8 周）+ 恢复演练周期；指纹密钥永久保留；旧备份解密必须演练验证。
@@ -161,7 +162,7 @@ WantedBy=multi-user.target
 | 时钟漂移 | chrony 偏移 >1s 告警 | 停流量/让调用方暂停契约 → `chronyc tracking`/校时 → 核对时间戳与委托后再恢复；不手工跳时/重放 |
 | 券商认证失败/登录硬锁 | `auth_failed`、`accounts.login_locked_at` 非空 | **不重启试图绕过**（硬锁持久化）；下游用正确凭据显式重开（受冷却/限速）；不高频重登、不重发 `unknown`、不改库 |
 | OCR 未配置/运行中不可用 | 账户 `config_error`（未配置，不重试）或 `solver_unavailable`（暂态退避） | 未配置：配置 `ocr.mode: internal` 后重启/重开；不可用：检查二进制内嵌模型/日志（CRC/推理错误/券商页面变更），等待退避自动恢复；不反复登录、不耗券商预算、不置硬锁 |
-| 日历刷新失败/缺失 | 刷新失败日志；创建/信号 503/拒绝 | 检查网络与 fuyao key（`fuyao_api_key_file`）；修复后等待刷新；fail-closed，不用记忆规则 |
+| 日历刷新失败/缺失 | 刷新失败日志；创建/信号 503/拒绝 | 检查网络与 fuyao key（`keys.fuyao_api_key`）；修复后等待刷新；fail-closed，不用记忆规则 |
 | `unknown` 委托堆积 | 事件/日志/只读查询 | 保持契约 `paused`，只读核对/唯一候选认领；0/多候选保持 unknown，保留审计；禁重发/试探撤单/改状态 |
 | 崩溃循环/锁被占用 | systemd 重启计数、退出码 75/78/1 | 收集日志定位；75 检查是否有另一实例/迁移；78 修配置/密钥/schema；不关闭校验绕过；必要时按发布回滚 |
 | 半迁移失败 | migrate 非零、版本/表结构不一致 | 按「数据库与迁移」人工修复步骤，先备份、核对 checksum/DDL，不盲目重跑 |
@@ -170,6 +171,6 @@ WantedBy=multi-user.target
 
 ## 安全运维
 
-- 专用非 root 用户运行；密钥文件 pactum 属主/0600/普通文件/拒符号链接；生产密钥只走文件（env 仅 dev 且 prod 拒绝）；DB 账号最小权限并做负向验证；默认只监听回环，明文仅回环，非回环强制 TLS。
+- 专用非 root 用户运行；唯一真实配置 `configs/pactum.toml` 0600 且 gitignore，构建内嵌进 `/usr/local/bin/pactum`（0750 root:pactum）；不使用配置环境变量或独立密钥文件；DB 账号最小权限并做负向验证；默认只监听回环，明文仅回环，非回环强制 TLS。
 - `pctm_audit_logs`/事件永久保留并纳入备份；NTP/chrony 同步；出网白名单（券商/行情/日历/DB/NTP/备份/更新源/DNS）；日志/审计/备份不含 Authorization、API Key、密文、会话；运维命令不打印密钥与 DSN 密码。
 - 密钥生成/轮换/备份恢复、调用方 Key 轮换建议双人复核并记录变更单；依赖升级小批次评审（`go mod verify`/`govulncheck`）后走备份、演练与发布窗口。

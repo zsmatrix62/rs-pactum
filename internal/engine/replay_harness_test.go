@@ -83,11 +83,11 @@ func writeReplayKeyFiles(t *testing.T, dir, scenarioID string) {
 
 func readReplayKeyrings(t *testing.T, dir string) (*account.Keyring, *account.Keyring) {
 	t.Helper()
-	enc, err := account.ReadKeyFile(filepath.Join(dir, "enc.keys"), "PACTUM_REPLAY_ENC_KEY_", "dev", "enc_v1")
+	enc, err := account.ReadKeyFile(filepath.Join(dir, "enc.keys"), "enc_v1")
 	if err != nil {
 		t.Fatalf("load enc keyring: %v", err)
 	}
-	fp, err := account.ReadKeyFile(filepath.Join(dir, "fp.keys"), "PACTUM_REPLAY_FP_KEY_", "dev", "fp_v1")
+	fp, err := account.ReadKeyFile(filepath.Join(dir, "fp.keys"), "fp_v1")
 	if err != nil {
 		t.Fatalf("load fp keyring: %v", err)
 	}

@@ -6,7 +6,7 @@ import (
 )
 
 func TestConfigPermissionsTrailingAndCalendarTime(t *testing.T) {
-	p := writeConfig(t, minimalYAML())
+	p := writeConfig(t, minimalTOML())
 	if err := os.Chmod(p, 0o640); err != nil {
 		t.Fatal(err)
 	}
@@ -19,11 +19,11 @@ func TestConfigPermissionsTrailingAndCalendarTime(t *testing.T) {
 	if _, err := Load(p); err == nil {
 		t.Fatal("0660 config must be rejected")
 	}
-	trailing := writeConfig(t, minimalYAML()+"---\nmode: dev\n")
+	trailing := writeConfig(t, minimalTOML()+"\n---\nmode = \"dev\"\n")
 	if _, err := Load(trailing); err == nil {
-		t.Fatal("trailing YAML document must be rejected")
+		t.Fatal("invalid trailing TOML must be rejected")
 	}
-	badCal := writeConfig(t, minimalYAML()+"engine:\n  calendar_refresh_at: \"25:99\"\n")
+	badCal := writeConfig(t, minimalTOML()+"\n[engine]\ncalendar_refresh_at = \"25:99\"\n")
 	if _, err := Load(badCal); err == nil {
 		t.Fatal("invalid calendar_refresh_at must be rejected")
 	}
