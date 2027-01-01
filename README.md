@@ -57,7 +57,7 @@ task check
 task logs
 ```
 
-The API is served at `/v1` (see `docs/design/07-api.md`). `GET /healthz` is liveness; `GET /readyz` becomes ready after state load and recovery startup.
+The API is served at `/v1` (see `docs/design/07-api.md`) and exposed in production at `https://pactum.eeerr.cc` via host Caddy TLS termination (health endpoints are host-local only). `GET /healthz` is liveness; `GET /readyz` becomes ready after state load and recovery startup.
 
 All database tables use the `pctm_` prefix (including `pctm_schema_migrations`), so the database can be shared with other projects. Only one serve container must run per database (flock + MySQL `GET_LOCK`).
 

@@ -136,6 +136,7 @@ task status
 - 反代透传 `X-Forwarded-For` 必须覆盖；应用只对 `http.trusted_proxies` 中的直连对端读取 XFF，自右向左跳过可信跳取第一个非可信 IP。`/healthz`、`/readyz` 免鉴权/免限流，但仅内网/管理口或反代 deny 暴露，不公网开放。
 - 容器出站只允许券商/行情（含 TDX 7709 TCP）、Fuyao、MySQL RDS、NTP/更新/备份目标与 DNS；RDS 安全组仅允许应用出口 IP/网段。镜像内的 CA bundle 仅用于出站 HTTPS 校验（券商/Fuyao/DB TLS），不用于入站 HTTPS。
 - `pactum` 单实例约束：容器使用 MySQL `GET_LOCK` + 容器内 flock；同一数据库只能运行一个 serve 容器。
+- 生产公网入口：`https://pactum.eeerr.cc`（阿里云 DNS `A → 8.137.151.210`；宿主机 `rail-caddy`/Caddy 自动 TLS → `127.0.0.1:18080`）；Caddy 对 `/healthz`、`/readyz` 返回 404，健康检查只走本机回环。
 
 ## 备份、恢复与演练
 
