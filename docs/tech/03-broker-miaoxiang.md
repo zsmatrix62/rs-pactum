@@ -31,8 +31,7 @@ internal/broker/miaoxiang/
 - 判定顺序：
   1. 网络/ctx 超时、断连、读体失败 → `Transport`；
   2. 响应体为空/非 JSON：HTTP 非 2xx 先按状态归类（见下），否则 `Decode`；
-  3. 响应体是信封：先按信封判定；**成功信封即使 HTTP 非 2xx 也接受**（与基准忽略状态码一致）；非成功信封若命中限频/认证关键词按下方规则处理；HTTP 非 2xx 的非成功信封回退 HTTP 状态归类；
-  4. 2xx 非成功信封：`message` 含限频关键词（`频率/频繁/稍后再试/rate limit/too many`）→ 记录退避/冷却并返回该非成功信封；其余返回该非成功信封。
+  3. 响应体是信封：先按信封判定；**成功信封即使 HTTP 非 2xx 也接受**（与基准忽略状态码一致）；非成功信封且 `message` 含限频关键词（`频率/频繁/稍后再试/rate limit/too many`）→ 记录退避/冷却并返回该非成功信封；其余非成功信封在 HTTP 非 2xx 时回退 HTTP 状态归类，2xx 时返回该非成功信封。
 - HTTP 状态归类（仅用于非 2xx 的错误响应/非信封回退）：`429` → `RateLimited`（`Retry-After` 支持秒或 HTTP 日期）；`401/403` → `AuthFailed`（`MaybeSent=false`）；其他 → `BrokerAPI`。
 - 业务响应到方法结果的映射：
   - 查询（Snapshot/Orders/Trades）非成功 → `BrokerAPI`（空 message 用默认中文文案：`妙想持仓查询失败`/`妙想委托查询失败`/`妙想成交查询失败`）。
@@ -108,7 +107,7 @@ internal/broker/miaoxiang/
 ## 错误模型与限频
 
 - 每账户实例维护 `rateLimitUntil`/`backoff`（2s→4s→…封顶 30s，成功归零）与注入 `Clock`。
-- 2xx 信封非成功且 message 命中限频词 → 记录退避/冷却并返回信封（Submit/Cancel→Rejected，查询→BrokerAPI，Login/Renew→业务错误）；之后冷却期内调用 → `RateLimited`（`MaybeSent=false`，`RetryAfter=剩余`，不发请求）。
+- 信封非成功且 message 命中限频词 → 记录退避/冷却并返回信封（Submit/Cancel→Rejected，查询→BrokerAPI，Login/Renew→业务错误）；之后冷却期内调用 → `RateLimited`（`MaybeSent=false`，`RetryAfter=剩余`，不发请求）。
 - HTTP 429 → `RateLimited`（`RetryAfter` 优先取响应头秒/HTTP 日期，否则本地退避；`MaybeSent=maybeSent`）；提交/撤单发送后 5xx/其他非 2xx → `BrokerAPI, MaybeSent=true`；401/403 → `AuthFailed, MaybeSent=false`。
 - 本地冷却期命中 → `RateLimited, MaybeSent=false`；不 sleep/不自动重试；account 侧统一冷却/退避；限频不限 Key 失效。
 - 发送后超时/断连 → `Transport, MaybeSent=true`（Submit/Cancel）；响应解码失败 → `Decode, MaybeSent=maybeSent`；Submit 成功但无单号不再当 Decode（`Accepted` 空单号）。
