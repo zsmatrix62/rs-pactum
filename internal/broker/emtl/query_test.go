@@ -141,7 +141,7 @@ func TestOrdersErrorsAndIncomplete(t *testing.T) {
 		{"non-json", "plain text", 200, "", broker.ErrDecode},
 		{"empty", "", 200, "", broker.ErrDecode},
 		{"empty-object", "{}", 200, "", broker.ErrDecode},
-		{"errcode", `{"Status":0,"Errcode":7,"Message":"bad"}`, 200, "", broker.ErrBrokerAPI},
+		{"errcode", `{"Status":0,"Errcode":7,"Message":"bad"}`, 200, "", broker.ErrDecode},
 		{"429", "busy", 429, "5", broker.ErrRateLimited},
 		{"500", "oops", 500, "", broker.ErrBrokerAPI},
 		{"status-minus2", `{"Status":-2}`, 200, "", broker.ErrSessionExpired},
@@ -163,11 +163,10 @@ func TestOrdersErrorsAndIncomplete(t *testing.T) {
 			if tc.wantKind == broker.ErrRateLimited && be.RetryAfter != 5*time.Second {
 				t.Fatalf("retryAfter = %v", be.RetryAfter)
 			}
-			if tc.wantKind == broker.ErrSessionExpired && a.client.ValidateKey() != "" {
-				t.Fatal("SessionExpired should clear key")
-			}
-			if tc.wantKind != broker.ErrSessionExpired && tc.name != "non-json" && tc.name != "empty" && tc.name != "empty-object" && a.client.ValidateKey() != "K1" {
-				t.Fatal("API error should preserve key")
+			// check_resp only mutates session state via re_login; with no stored
+			// credentials the seeded key is preserved.
+			if a.client.ValidateKey() != "K1" {
+				t.Fatalf("key should be preserved, got %q", a.client.ValidateKey())
 			}
 		})
 	}

@@ -72,9 +72,14 @@
         "TestLoginHTTP429And500",
         "TestSolverFixtures",
         "TestLoginSolverUnavailableAndTransient",
-        "TestOrderOutcomeConflictingStatusRetcodeRejected",
+        "TestOrderOutcomeRustSuccessRules",
         "TestOrdersMissingDataIsError",
-        "TestTradesMissingDataIsError"
+        "TestTradesMissingDataIsError",
+        "TestSessionExpiryTriggersReloginAndRetryOnce",
+        "TestConcurrentExpiryReloginOnce",
+        "TestOrderOutcomeRustFieldRules",
+        "TestQueryResponseRulesMatchRust",
+        "TestUnifiedAssetsMergesAndToleratesFailures"
       ]
     },
     {

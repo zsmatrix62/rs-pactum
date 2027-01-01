@@ -68,10 +68,9 @@ func EmtTradeEncrypt(content string) (string, error) {
 func RandomUnit() float64 {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		// crypto/rand failing is fatal for login randomness; derive a fallback
-		// from time so a rare entropy failure does not panic in a library.
-		u := time.Now().UnixNano()
-		return float64(uint64(u)>>11) / float64(uint64(1)<<53)
+		// Match emtl-rs OsRng: entropy failure aborts rather than falling back to
+		// predictable time-based randomness for login requests.
+		panic("crypto/rand failed: " + err.Error())
 	}
 	var x uint64
 	for i := 0; i < 8; i++ {
@@ -353,39 +352,47 @@ type IntLike struct {
 	Valid bool
 }
 
+// UnmarshalJSON mirrors emtl-rs as_int_like: JSON integers/floats (truncated
+// toward zero and range-checked) and numeric strings are accepted; other
+// JSON types simply yield Valid=false rather than failing the whole response.
 func (v *IntLike) UnmarshalJSON(data []byte) error {
+	v.Value, v.Valid = 0, false
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "" || trimmed == "null" {
-		v.Value = 0
-		v.Valid = false
 		return nil
 	}
 	if trimmed[0] == '"' {
 		var s string
 		if err := jsonUnmarshalString([]byte(trimmed), &s); err != nil {
-			return err
+			return nil
 		}
 		s = strings.TrimSpace(s)
 		if s == "" {
-			v.Valid = false
 			return nil
 		}
 		n, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
-			return fmt.Errorf("invalid IntLike string %q", s)
+			return nil
 		}
-		v.Value = n
-		v.Valid = true
+		v.Value, v.Valid = n, true
 		return nil
 	}
-	if trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == 't' || trimmed[0] == 'f' {
-		return invalidJSONTypeError("expected number or numeric string")
+	if trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == 't' || trimmed[0] == 'f' || trimmed[0] == 'n' {
+		return nil
 	}
-	n, err := strconv.ParseInt(trimmed, 10, 64)
-	if err != nil {
-		return fmt.Errorf("invalid IntLike number %q", trimmed)
+	if !strings.ContainsAny(trimmed, ".eE") {
+		if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			v.Value, v.Valid = n, true
+			return nil
+		}
 	}
-	v.Value = n
-	v.Valid = true
+	f, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil
+	}
+	if !(f >= float64(math.MinInt64) && f < float64(math.MaxInt64)) {
+		return nil
+	}
+	v.Value, v.Valid = int64(math.Trunc(f)), true
 	return nil
 }

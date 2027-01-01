@@ -61,11 +61,5 @@ func (s *Solver) Solve(ctx context.Context, image []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", emtl.ErrTransient, err)
 	}
-	if len(code) != 4 {
-		// The live captcha is always 4 characters. Treat a short/long decode as
-		// an invalid output so the login loop fetches a fresh image instead of
-		// submitting a wrong code to the broker.
-		return "", nil
-	}
 	return code, nil
 }

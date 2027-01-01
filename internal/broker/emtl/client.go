@@ -7,14 +7,28 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/htmlindex"
+)
+
+const (
+	defaultSessionMinutes  = 180
+	defaultMaxCaptchaTries = 8
+	retryDelay             = 300 * time.Millisecond
+	captchaHTTPTimeout     = 60 * time.Second
+	connectTimeout         = 10 * time.Second
+	requestTimeout         = 30 * time.Second
 )
 
 // Field is one ordered form field.
@@ -68,7 +82,37 @@ type HTTPResponse struct {
 	Body        []byte
 }
 
+func charsetLabel(contentType string) string {
+	for _, part := range strings.Split(contentType, ";") {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "charset") {
+			return strings.Trim(strings.TrimSpace(value), "\"")
+		}
+	}
+	return ""
+}
+
+// Text decodes the body with Content-Type charset fallback UTF-8, matching
+// emtl-rs HttpResponse::text.
 func (r *HTTPResponse) Text() string {
+	if utf8.Valid(r.Body) {
+		return string(r.Body)
+	}
+	if label := charsetLabel(r.ContentType); label != "" {
+		if enc, err := htmlindex.Get(label); err == nil {
+			if decoded, err := enc.NewDecoder().Bytes(r.Body); err == nil {
+				return string(decoded)
+			}
+		}
+	}
+	if enc, err := htmlindex.Get("utf-8"); err == nil {
+		if decoded, err := enc.NewDecoder().Bytes(r.Body); err == nil {
+			return string(decoded)
+		}
+	}
 	return string(r.Body)
 }
 
@@ -86,6 +130,8 @@ type Client struct {
 	captcha        CaptchaSolver
 	sleep          func(context.Context, time.Duration) error
 	captchaTimeout time.Duration
+	maxAttempts    int
+	reloginMu      sync.Mutex
 
 	mu          sync.Mutex
 	validateKey string
@@ -114,25 +160,22 @@ func New(cfg ClientConfig) *Client {
 
 func NewClient(cfg ClientConfig) *Client {
 	baseURL := cfg.BaseURL
-	if strings.TrimSpace(baseURL) == "" {
-		baseURL = JYWGBase
-	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
-		timeout = 30 * time.Second
+		timeout = requestTimeout
 	}
 	var base *http.Client
 	if cfg.HTTPClient != nil {
 		cloned := *cfg.HTTPClient
 		base = &cloned
 	} else {
-		base = &http.Client{}
+		dialer := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DialContext = dialer.DialContext
+		transport.TLSHandshakeTimeout = connectTimeout
+		base = &http.Client{Transport: transport}
 	}
 	jar, _ := cookiejar.New(nil)
-	captchaTimeout := cfg.CaptchaTimeout
-	if captchaTimeout <= 0 {
-		captchaTimeout = 3 * time.Second
-	}
 	sessionClient := *base
 	sessionClient.Jar = jar
 	if cfg.Timeout > 0 || sessionClient.Timeout <= 0 {
@@ -140,16 +183,29 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 	captchaClient := *base
 	captchaClient.Jar = nil
-	if cfg.Timeout > 0 || captchaClient.Timeout <= 0 {
-		captchaClient.Timeout = timeout
+	captchaClient.Timeout = captchaHTTPTimeout
+	if base.Timeout > 0 && base.Timeout < captchaHTTPTimeout {
+		captchaClient.Timeout = base.Timeout
 	}
 	solver := cfg.Captcha
 	if solver == nil {
-		solver = UnavailableSolver{}
+		if code := os.Getenv("EMTL_CAPTCHA_CODE"); code != "" {
+			solver = FixedCodeSolver{Code: code}
+		} else {
+			solver = UnavailableSolver{}
+		}
 	}
 	sleeper := cfg.Sleep
 	if sleeper == nil {
 		sleeper = defaultSleep
+	}
+	maxAttempts := defaultMaxCaptchaTries
+	if cfg.MaxCaptchaAttempts > 0 {
+		maxAttempts = cfg.MaxCaptchaAttempts
+	}
+	captchaTimeout := cfg.CaptchaTimeout
+	if captchaTimeout <= 0 {
+		captchaTimeout = 5 * time.Second
 	}
 	return &Client{
 		endpoints:      newEndpoints(baseURL),
@@ -158,6 +214,7 @@ func NewClient(cfg ClientConfig) *Client {
 		captcha:        solver,
 		sleep:          sleeper,
 		captchaTimeout: captchaTimeout,
+		maxAttempts:    maxAttempts,
 	}
 }
 
@@ -177,18 +234,25 @@ func (c *Client) Username() string {
 	return c.username
 }
 
-func (c *Client) clearValidateKey() {
+func (c *Client) setValidateKey(key string) {
 	c.mu.Lock()
-	c.validateKey = ""
+	c.validateKey = key
 	c.mu.Unlock()
 }
 
-func (c *Client) setSession(key, username, password string) {
+func (c *Client) clearValidateKey() {
+	c.setValidateKey("")
+}
+
+func (c *Client) setUsername(username string) {
 	c.mu.Lock()
-	c.validateKey = key
 	c.username = username
+	c.mu.Unlock()
+}
+
+func (c *Client) rememberCredentials(username, password string) {
+	c.mu.Lock()
 	c.creds = &storedCreds{username: username, password: password}
-	c.epoch++
 	c.mu.Unlock()
 }
 
@@ -205,6 +269,12 @@ func (c *Client) sessionEpoch() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.epoch
+}
+
+func (c *Client) bumpEpoch() {
+	c.mu.Lock()
+	c.epoch++
+	c.mu.Unlock()
 }
 
 func (c *Client) newRequest(ctx context.Context, method, rawURL string, fields FormData, extra []headerKV) (*http.Request, error) {
@@ -283,107 +353,85 @@ func readHTTPResponse(resp *http.Response) (*HTTPResponse, error) {
 
 func httpStatusError(status int, retryAfter time.Duration, body []byte) *Error {
 	msg := fmt.Sprintf("HTTP error: %d", status)
+	e := apiError(status, msg, string(body))
 	if status == http.StatusTooManyRequests {
-		e := apiError(status, msg, string(body))
 		e.RetryAfter = retryAfter
-		return e
 	}
-	return apiError(status, msg, string(body))
+	return e
 }
 
+// checkResp mirrors emtl-rs _check_resp: image responses bypass every check,
+// non-200 is an Api error, then only truthy JSON Status:-2/-1 are classified.
 func (c *Client) checkResp(hr *HTTPResponse) error {
+	if strings.Contains(hr.ContentType, "image") {
+		return nil
+	}
 	if hr.StatusCode != http.StatusOK {
-		return httpStatusError(hr.StatusCode, hr.RetryAfter, hr.Body)
+		return httpStatusError(hr.StatusCode, hr.RetryAfter, []byte(hr.Text()))
 	}
 	trimmed := bytes.TrimSpace(hr.Body)
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
 		return nil
 	}
 	var st struct {
-		Status  *IntLike    `json:"Status"`
-		Message *FlexString `json:"Message"`
+		Status  *IntLike     `json:"Status"`
+		Message optionString `json:"Message"`
 	}
 	if err := json.Unmarshal(trimmed, &st); err != nil {
 		return nil
 	}
-	if st.Status != nil && st.Status.Valid {
-		switch st.Status.Value {
-		case -2:
-			return sessionError("Session expired, please login again")
-		case -1:
-			msg := ""
-			if st.Message != nil {
-				msg = strings.TrimSpace(string(*st.Message))
-			}
-			if msg == "" {
-				msg = "upstream returned Status -1: " + string(trimmed)
-			}
-			return apiError(hr.StatusCode, msg, string(trimmed))
+	if st.Status == nil || !st.Status.Valid {
+		return nil
+	}
+	switch st.Status.Value {
+	case -2:
+		return sessionError("Session expired, please login again")
+	case -1:
+		msg := ""
+		if st.Message.Set {
+			msg = strings.TrimSpace(st.Message.Value)
 		}
+		if msg == "" {
+			msg = "upstream returned Status -1: " + compactJSON(trimmed)
+		}
+		return apiError(hr.StatusCode, msg, compactJSON(trimmed))
+	default:
+		return nil
 	}
-	return nil
 }
 
-func (c *Client) handleSessionError(err error) error {
-	if isKind(err, ErrorKindSession) {
-		c.clearValidateKey()
+func (c *Client) send(ctx context.Context, httpClient *http.Client, method, rawURL string, fields FormData, extra []headerKV) (*HTTPResponse, error) {
+	req, err := c.newRequest(ctx, method, rawURL, fields, extra)
+	if err != nil {
+		return nil, err
 	}
-	return err
-}
-
-func (c *Client) checkRespHandle(hr *HTTPResponse) error {
-	return c.handleSessionError(c.checkResp(hr))
+	resp, err := c.do(httpClient, req)
+	if err != nil {
+		return nil, err
+	}
+	hr, err := readHTTPResponse(resp)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.checkResp(hr); err != nil {
+		return nil, err
+	}
+	return hr, nil
 }
 
 func parseAPIResponse(body []byte) (*Response[json.RawMessage], error) {
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return nil, decodeError("empty response")
-	}
-	if !json.Valid(trimmed) {
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
 		return nil, decodeError("invalid JSON response")
 	}
 	var resp Response[json.RawMessage]
 	if err := json.Unmarshal(trimmed, &resp); err != nil {
-		return nil, decodeError("invalid JSON response: " + err.Error())
-	}
-	if resp.Status == nil && resp.Message == nil && resp.Errcode == nil && resp.Count == nil && resp.Data == nil {
-		return nil, decodeError("empty JSON response")
+		return nil, decodeError("invalid JSON response")
 	}
 	return &resp, nil
 }
 
-func validateAPIResponse(resp *Response[json.RawMessage], body []byte) error {
-	if resp.Status != nil && resp.Status.Valid {
-		switch resp.Status.Value {
-		case -2:
-			return sessionError("Session expired, please login again")
-		case -1:
-			msg := ""
-			if resp.Message != nil {
-				msg = strings.TrimSpace(string(*resp.Message))
-			}
-			if msg == "" {
-				msg = "upstream returned Status -1: " + string(body)
-			}
-			return apiError(http.StatusOK, msg, string(body))
-		}
-	}
-	if resp.Errcode != nil && resp.Errcode.Valid && resp.Errcode.Value != 0 {
-		msg := ""
-		if resp.Message != nil {
-			msg = strings.TrimSpace(string(*resp.Message))
-		}
-		if msg == "" {
-			msg = fmt.Sprintf("upstream returned Errcode %d", resp.Errcode.Value)
-		}
-		return apiError(http.StatusOK, msg, string(body))
-	}
-	return nil
-}
-
-// QueryRaw performs a raw query POST. It never auto-relogs in.
-func (c *Client) QueryRaw(ctx context.Context, tag Tag, form FormData) (*HTTPResponse, error) {
+func (c *Client) querySomething(ctx context.Context, tag Tag, form FormData) (*HTTPResponse, error) {
 	key := c.ValidateKey()
 	if key == "" {
 		return nil, sessionError("not logged in: no validate key")
@@ -392,41 +440,60 @@ func (c *Client) QueryRaw(ctx context.Context, tag Tag, form FormData) (*HTTPRes
 		form = defaultQueryForm()
 	}
 	rawURL := c.endpoints.Query(tag) + key
-	req, err := c.newRequest(ctx, http.MethodPost, rawURL, form, []headerKV{{name: "X-Requested-With", value: "XMLHttpRequest"}})
-	if err != nil {
+	return c.send(ctx, c.httpClient, http.MethodPost, rawURL, form, []headerKV{{name: "X-Requested-With", value: "XMLHttpRequest"}})
+}
+
+func (c *Client) querySomethingWithRetry(ctx context.Context, tag Tag, form FormData) (*HTTPResponse, error) {
+	epoch := c.sessionEpoch()
+	hr, err := c.querySomething(ctx, tag, form)
+	if err == nil {
+		return hr, nil
+	}
+	if !isKind(err, ErrorKindSession) {
 		return nil, err
 	}
-	resp, err := c.do(c.httpClient, req)
-	if err != nil {
-		return nil, err
+	if c.sessionEpoch() != epoch {
+		return c.querySomething(ctx, tag, form)
 	}
-	hr, err := readHTTPResponse(resp)
-	if err != nil {
-		return nil, err
+	if _, lerr := c.reLogin(ctx, epoch); lerr != nil {
+		return nil, lerr
 	}
-	if err := c.checkRespHandle(hr); err != nil {
-		return nil, err
+	return c.querySomething(ctx, tag, form)
+}
+
+func (c *Client) reLogin(ctx context.Context, expectedEpoch uint64) (string, error) {
+	return c.reLoginWithAttempts(ctx, expectedEpoch, c.maxAttempts)
+}
+
+func (c *Client) reLoginWithAttempts(ctx context.Context, expectedEpoch uint64, maxAttempts int) (string, error) {
+	username, password, ok := c.credentials()
+	if !ok {
+		return "", sessionError("session expired and no credentials stored; call login() again")
 	}
-	return hr, nil
+	c.reloginMu.Lock()
+	defer c.reloginMu.Unlock()
+	if c.sessionEpoch() != expectedEpoch {
+		return c.ValidateKey(), nil
+	}
+	c.clearValidateKey()
+	return c.loginWithDurationAttempts(ctx, username, password, defaultSessionMinutes, maxAttempts)
+}
+
+// QueryRaw performs a query POST, auto-relogging in once on session expiry.
+func (c *Client) QueryRaw(ctx context.Context, tag Tag, form FormData) (*HTTPResponse, error) {
+	return c.querySomethingWithRetry(ctx, tag, form)
 }
 
 func (c *Client) queryParsed(ctx context.Context, tag Tag, form FormData) (*Response[json.RawMessage], error) {
-	hr, err := c.QueryRaw(ctx, tag, form)
+	hr, err := c.querySomethingWithRetry(ctx, tag, form)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := parseAPIResponse(hr.Body)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateAPIResponse(resp, hr.Body); err != nil {
-		return nil, c.handleSessionError(err)
-	}
-	return resp, nil
+	return parseAPIResponse(hr.Body)
 }
 
 func (c *Client) Query(ctx context.Context, tag Tag, form FormData) (json.RawMessage, error) {
-	hr, err := c.QueryRaw(ctx, tag, form)
+	hr, err := c.querySomethingWithRetry(ctx, tag, form)
 	if err != nil {
 		return nil, err
 	}
@@ -480,17 +547,42 @@ func (c *Client) QueryFundsFlow(ctx context.Context, size int64, startTime, endT
 	return c.queryParsed(ctx, TagQueryFundsFlow, historyForm(size, startTime, endTime))
 }
 
-// CheckSession performs an asset/position query and reports whether the
-// session is valid. Only SessionExpired clears the in-memory validate key.
+// UnifiedAssets mirrors emtl-rs UnifiedAssets: each side is nil on failure.
+type UnifiedAssets struct {
+	Normal *Response[json.RawMessage]
+	Credit *Response[json.RawMessage]
+}
+
+func (c *Client) UnifiedAssetsAndPositions(ctx context.Context) UnifiedAssets {
+	var normal, credit *Response[json.RawMessage]
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if resp, err := c.QueryAssetAndPosition(ctx); err == nil {
+			normal = resp
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if resp, err := c.QueryCreditAssetAndPosition(ctx); err == nil {
+			credit = resp
+		}
+	}()
+	wg.Wait()
+	return UnifiedAssets{Normal: normal, Credit: credit}
+}
+
+// CheckSession does one raw asset/position query without auto re-login.
 func (c *Client) CheckSession(ctx context.Context) error {
 	if c.ValidateKey() == "" {
 		return sessionError("no validate key stored")
 	}
-	_, err := c.QueryAssetAndPosition(ctx)
+	_, err := c.querySomething(ctx, TagQueryAssetAndPos, nil)
 	return err
 }
 
-func (c *Client) createOrderRaw(ctx context.Context, stockCode, tradeType, market, priceText string, amount int64) (*HTTPResponse, error) {
+func (c *Client) createOrderRequest(ctx context.Context, stockCode, tradeType, market, priceText string, amount int64) (*HTTPResponse, error) {
 	if err := CheckStockCode(stockCode); err != nil {
 		return nil, err
 	}
@@ -500,16 +592,15 @@ func (c *Client) createOrderRaw(ctx context.Context, stockCode, tradeType, marke
 	if err := CheckMarket(market); err != nil {
 		return nil, err
 	}
-	cents, ok := ParseDecimalCents(priceText)
-	if !ok || cents <= 0 {
-		return nil, invalidInputError("委托价格必须大于 0")
+	price, err := strconv.ParseFloat(strings.TrimSpace(priceText), 64)
+	if err != nil {
+		return nil, invalidInputError("委托价格必须是有限数")
+	}
+	if err := CheckPrice(price); err != nil {
+		return nil, err
 	}
 	if err := CheckAmount(amount); err != nil {
 		return nil, err
-	}
-	key := c.ValidateKey()
-	if key == "" {
-		return nil, sessionError("not logged in: no validate key")
 	}
 	form := FormData{
 		{Name: "stockCode", Value: stockCode},
@@ -519,27 +610,12 @@ func (c *Client) createOrderRaw(ctx context.Context, stockCode, tradeType, marke
 		{Name: "price", Value: priceText},
 		{Name: "amount", Value: strconv.FormatInt(amount, 10)},
 	}
-	req, err := c.newRequest(ctx, http.MethodPost, c.endpoints.Query(TagCreateOrder)+key, form, []headerKV{{name: "X-Requested-With", value: "XMLHttpRequest"}})
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.do(c.httpClient, req)
-	if err != nil {
-		return nil, err
-	}
-	hr, err := readHTTPResponse(resp)
-	if err != nil {
-		return nil, err
-	}
-	if hr.StatusCode != http.StatusOK {
-		return nil, httpStatusError(hr.StatusCode, hr.RetryAfter, hr.Body)
-	}
-	return hr, nil
+	return c.querySomethingWithRetry(ctx, TagCreateOrder, form)
 }
 
 // CreateOrder sends a create-order request and returns the upstream JSON.
 func (c *Client) CreateOrder(ctx context.Context, stockCode, tradeType, market string, price float64, amount int64) (json.RawMessage, error) {
-	hr, err := c.createOrderRaw(ctx, stockCode, tradeType, market, FormatFloat(price), amount)
+	hr, err := c.createOrderRequest(ctx, stockCode, tradeType, market, FormatFloat(price), amount)
 	if err != nil {
 		return nil, err
 	}
@@ -553,40 +629,27 @@ func (c *Client) CreateOrder(ctx context.Context, stockCode, tradeType, market s
 }
 
 func (c *Client) createOrderOutcomePrice(ctx context.Context, stockCode, tradeType, market, priceText string, amount int64) (*OrderOutcome, error) {
-	hr, err := c.createOrderRaw(ctx, stockCode, tradeType, market, priceText, amount)
+	hr, err := c.createOrderRequest(ctx, stockCode, tradeType, market, priceText, amount)
 	if err != nil {
-		return nil, c.handleSessionError(err)
+		return nil, err
 	}
 	outcome, err := parseOrderOutcome(hr.Body)
 	if err != nil {
-		return nil, c.handleSessionError(err)
-	}
-	if outcome.Success && outcome.OrderNo == "" {
-		return nil, decodeError("create-order response missing Wtbh")
+		return nil, err
 	}
 	if outcome.NeedsDateLookup() {
-		rows, lookupErr := c.lookupTodayOrderRows(ctx)
-		if lookupErr == nil {
+		if resp, lookupErr := c.QueryOrders(ctx); lookupErr == nil {
+			rows := make([]OrderRow, 0, len(resp.Data))
+			for _, raw := range resp.Data {
+				var row OrderRow
+				if err := json.Unmarshal(raw, &row); err == nil {
+					rows = append(rows, row)
+				}
+			}
 			outcome.FillDateFromOrders(rows)
 		}
 	}
 	return outcome, nil
-}
-
-func (c *Client) lookupTodayOrderRows(ctx context.Context) ([]OrderRow, error) {
-	resp, err := c.QueryOrders(ctx)
-	if err != nil {
-		return nil, err
-	}
-	rows := make([]OrderRow, 0, len(resp.Data))
-	for _, raw := range resp.Data {
-		var row OrderRow
-		if err := json.Unmarshal(raw, &row); err != nil {
-			continue
-		}
-		rows = append(rows, row)
-	}
-	return rows, nil
 }
 
 // CreateOrderOutcome creates an order and interprets the response.
@@ -594,36 +657,14 @@ func (c *Client) CreateOrderOutcome(ctx context.Context, stockCode, tradeType, m
 	return c.createOrderOutcomePrice(ctx, stockCode, tradeType, market, FormatFloat(price), amount)
 }
 
-func (c *Client) cancelOrderRaw(ctx context.Context, orderStr string) (*HTTPResponse, error) {
+// CancelOrder cancels an order; orderStr is YYYYMMDD_编号.
+func (c *Client) CancelOrder(ctx context.Context, orderStr string) (string, error) {
 	orderStr = strings.TrimSpace(orderStr)
 	if err := CheckOrderStr(orderStr); err != nil {
-		return nil, err
-	}
-	key := c.ValidateKey()
-	if key == "" {
-		return nil, sessionError("not logged in: no validate key")
+		return "", err
 	}
 	form := FormData{{Name: "revokes", Value: orderStr}}
-	req, err := c.newRequest(ctx, http.MethodPost, c.endpoints.Query(TagCancelOrder)+key, form, []headerKV{{name: "X-Requested-With", value: "XMLHttpRequest"}})
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.do(c.httpClient, req)
-	if err != nil {
-		return nil, err
-	}
-	hr, err := readHTTPResponse(resp)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.checkRespHandle(hr); err != nil {
-		return nil, err
-	}
-	return hr, nil
-}
-
-func (c *Client) CancelOrder(ctx context.Context, orderStr string) (string, error) {
-	hr, err := c.cancelOrderRaw(ctx, orderStr)
+	hr, err := c.querySomethingWithRetry(ctx, TagCancelOrder, form)
 	if err != nil {
 		return "", err
 	}
@@ -642,19 +683,8 @@ func (c *Client) CancelOrderOutcome(ctx context.Context, orderStr string) (*Canc
 var validateKeyPattern = regexp.MustCompile(`id="em_validatekey" type="hidden" value="(.*?)"`)
 
 func (c *Client) getEmValidateKey(ctx context.Context) (string, error) {
-	req, err := c.newRequest(ctx, http.MethodGet, c.endpoints.TradeBuy(), nil, nil)
+	hr, err := c.send(ctx, c.httpClient, http.MethodGet, c.endpoints.TradeBuy(), nil, nil)
 	if err != nil {
-		return "", err
-	}
-	resp, err := c.do(c.httpClient, req)
-	if err != nil {
-		return "", err
-	}
-	hr, err := readHTTPResponse(resp)
-	if err != nil {
-		return "", err
-	}
-	if err := c.checkRespHandle(hr); err != nil {
 		return "", err
 	}
 	matches := validateKeyPattern.FindStringSubmatch(hr.Text())
@@ -662,267 +692,171 @@ func (c *Client) getEmValidateKey(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	key := strings.TrimSpace(matches[1])
+	if key == "" {
+		return "", nil
+	}
+	c.setValidateKey(key)
 	return key, nil
 }
 
-var errInvalidCaptchaImage = errors.New("invalid captcha image")
-
-func (c *Client) fetchCaptchaImage(ctx context.Context) (float64, []byte, error) {
+func (c *Client) getCaptchaCode(ctx context.Context) (float64, string, error) {
 	randomNum := RandomUnit()
 	rawURL := c.endpoints.Captcha() + FormatFloat(randomNum)
-	req, err := c.newRequest(ctx, http.MethodGet, rawURL, nil, nil)
+	hr, err := c.send(ctx, c.captchaHTTP, http.MethodGet, rawURL, nil, nil)
 	if err != nil {
-		return randomNum, nil, err
+		return randomNum, "", err
 	}
-	resp, err := c.do(c.captchaHTTP, req)
+	solveCtx := ctx
+	var cancel context.CancelFunc
+	if c.captchaTimeout > 0 {
+		solveCtx, cancel = context.WithTimeout(ctx, c.captchaTimeout)
+		defer cancel()
+	}
+	code, err := c.captcha.Solve(solveCtx, hr.Body)
 	if err != nil {
-		return randomNum, nil, err
+		if errors.Is(err, ErrUnavailable) {
+			return randomNum, "", invalidInputError("no captcha solver configured (enable the ocr feature or inject one)")
+		}
+		if errors.Is(err, ErrTransient) {
+			return randomNum, "", &Error{Kind: ErrorKindCaptchaUnavailable, Message: "captcha solver unavailable: " + err.Error()}
+		}
+		if e, ok := err.(*Error); ok {
+			return randomNum, "", e
+		}
+		return randomNum, "", &Error{Kind: ErrorKindCaptcha, Message: "captcha error: " + err.Error()}
 	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		return randomNum, nil, httpStatusError(resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), body)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxCaptchaImageBytes+1))
-	_ = resp.Body.Close()
-	if err != nil {
-		return randomNum, nil, transportError("transport error: read captcha: " + err.Error())
-	}
-	if len(body) > maxCaptchaImageBytes {
-		return randomNum, nil, fmt.Errorf("%w: exceeds 1 MiB", errInvalidCaptchaImage)
-	}
-	if err := ValidateCaptchaImage(body); err != nil {
-		return randomNum, nil, fmt.Errorf("%w: %v", errInvalidCaptchaImage, err)
-	}
-	return randomNum, body, nil
+	return randomNum, code, nil
 }
 
-func classifyLoginBody(body []byte) *Error {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || !json.Valid(trimmed) {
-		return nil
+func loginErrorMessage(e *Error) string {
+	if e == nil {
+		return ""
 	}
-	var st struct {
-		Status  *IntLike    `json:"Status"`
-		Retcode *IntLike    `json:"retcode"`
-		Message *FlexString `json:"Message"`
+	var parsed struct {
+		Message optionString `json:"Message"`
 	}
-	if err := json.Unmarshal(trimmed, &st); err != nil {
-		return nil
+	if json.Unmarshal([]byte(e.Response), &parsed) == nil && parsed.Message.Set {
+		return parsed.Message.Value
 	}
-	statusVal := int64(1)
-	hasStatus := false
-	if st.Status != nil && st.Status.Valid {
-		statusVal = st.Status.Value
-		hasStatus = true
-	} else if st.Retcode != nil && st.Retcode.Valid {
-		statusVal = st.Retcode.Value
-		hasStatus = true
-	}
-	if !hasStatus {
-		return nil
-	}
-	if statusVal == -2 {
-		return sessionError("Session expired, please login again")
-	}
-	if statusVal == -1 {
-		msg := ""
-		if st.Message != nil {
-			msg = strings.TrimSpace(string(*st.Message))
-		}
-		if msg == "" {
-			msg = "login failed: " + string(trimmed)
-		}
-		return loginError(msg)
-	}
-	return nil
+	return e.Message
 }
 
-func (c *Client) loginWithDurationAttempts(ctx context.Context, username, password string, duration, maxAttempts int) (key string, err error) {
-	username = strings.TrimSpace(username)
-	if duration <= 0 {
-		duration = 1800
+func (c *Client) loginOnce(ctx context.Context, username, password string, duration int) (string, error, bool) {
+	if username == "" {
+		username = os.Getenv("EM_USERNAME")
 	}
-	if maxAttempts <= 0 {
-		maxAttempts = 8
+	if password == "" {
+		password = os.Getenv("EM_PASSWORD")
 	}
-	if maxAttempts > 8 {
-		maxAttempts = 8
-	}
-	if username == "" || password == "" {
-		return "", invalidInputError("username and password must not be empty")
-	}
-	succeeded := false
-	defer func() {
-		if !succeeded {
-			c.clearValidateKey()
-		}
-	}()
-	switch c.captcha.(type) {
-	case UnavailableSolver, *UnavailableSolver:
-		return "", &Error{Kind: ErrorKindInvalidInput, Message: "no captcha solver configured", LoginAttempts: 0}
-	}
-	loginCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
+	c.setUsername(strings.TrimSpace(username))
 
+	randomNum, code, err := c.getCaptchaCode(ctx)
+	if err != nil {
+		return "", err, false
+	}
+	encrypted, err := EmtTradeEncrypt(strings.TrimSpace(password))
+	if err != nil {
+		return "", err, false
+	}
+	form := FormData{
+		{Name: "userId", Value: strings.TrimSpace(username)},
+		{Name: "password", Value: encrypted},
+		{Name: "randNumber", Value: FormatFloat(randomNum)},
+		{Name: "identifyCode", Value: code},
+		{Name: "duration", Value: strconv.Itoa(duration)},
+		{Name: "authCode", Value: ""},
+		{Name: "type", Value: "Z"},
+		{Name: "secInfo", Value: ""},
+	}
+	req, err := c.newRequest(ctx, http.MethodPost, c.endpoints.Login(), form, []headerKV{
+		{name: "X-Requested-With", value: "XMLHttpRequest"},
+		{name: "Referer", value: c.endpoints.LoginReferer()},
+	})
+	if err != nil {
+		return "", err, false
+	}
+	posted := true
+	resp, err := c.do(c.httpClient, req)
+	if err != nil {
+		return "", err, posted
+	}
+	hr, err := readHTTPResponse(resp)
+	if err != nil {
+		return "", err, posted
+	}
+	if err := c.checkResp(hr); err != nil {
+		if e, ok := err.(*Error); ok && e.Kind == ErrorKindAPI {
+			return "", loginError(loginErrorMessage(e)), posted
+		}
+		return "", err, posted
+	}
+	key, err := c.getEmValidateKey(ctx)
+	if err != nil {
+		return "", err, posted
+	}
+	if key == "" {
+		return "", loginError(fmt.Sprintf("Login failed for user '%s'. Please check username, password, and captcha.", username)), posted
+	}
+	c.rememberCredentials(strings.TrimSpace(username), strings.TrimSpace(password))
+	c.bumpEpoch()
+	return key, nil, posted
+}
+
+func setErrorAttempts(err error, submitted int) error {
+	if e, ok := err.(*Error); ok {
+		e.LoginAttempts = submitted
+	}
+	return err
+}
+
+func (c *Client) loginWithDurationAttempts(ctx context.Context, username, password string, duration, maxAttempts int) (string, error) {
+	if duration < 0 {
+		duration = 0
+	}
 	submitted := 0
-	consecutiveInvalid := 0
 	var lastErr *Error
-	const retryDelay = 300 * time.Millisecond
-
-	for cycle := 0; cycle < 8; cycle++ {
-		if loginCtx.Err() != nil {
-			break
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		key, err, posted := c.loginOnce(ctx, username, password, duration)
+		if posted {
+			submitted++
 		}
-		randomNum, image, imageErr := c.fetchCaptchaImage(loginCtx)
-		if imageErr != nil {
-			if errors.Is(imageErr, errInvalidCaptchaImage) {
-				consecutiveInvalid++
-				if consecutiveInvalid >= 3 {
-					if submitted == 0 {
-						return "", &Error{Kind: ErrorKindCaptchaUnavailable, Message: "captcha image invalid 3 times", LoginAttempts: submitted}
-					}
-					break
-				}
-				if cycle < 7 {
-					if sleepErr := c.sleep(loginCtx, retryDelay); sleepErr != nil {
-						break
-					}
-				}
-				continue
-			}
-			e := asError(imageErr)
-			e.LoginAttempts = submitted
-			if e.Kind == ErrorKindSession {
-				c.clearValidateKey()
-			}
-			return "", e
+		if err == nil {
+			return key, nil
 		}
-
-		solveCtx, cancelSolve := context.WithTimeout(loginCtx, c.captchaTimeout)
-		code, solveErr := c.captcha.Solve(solveCtx, image)
-		cancelSolve()
-		if solveErr != nil {
-			if errors.Is(solveErr, ErrUnavailable) {
-				return "", &Error{Kind: ErrorKindInvalidInput, Message: "no captcha solver configured", LoginAttempts: submitted}
-			}
-			return "", &Error{Kind: ErrorKindCaptchaUnavailable, Message: "captcha solver unavailable: " + solveErr.Error(), LoginAttempts: submitted}
+		if isKind(err, ErrorKindTransport) {
+			return "", setErrorAttempts(err, submitted)
 		}
-		code = strings.TrimSpace(code)
-		if !validCaptchaCode(code) {
-			consecutiveInvalid++
-			if consecutiveInvalid >= 3 {
-				if submitted == 0 {
-					return "", &Error{Kind: ErrorKindCaptchaUnavailable, Message: "invalid captcha output 3 times", LoginAttempts: submitted}
-				}
-				break
+		if isKind(err, ErrorKindLogin) {
+			if e, ok := err.(*Error); ok {
+				lastErr = e
 			}
-			if cycle < 7 {
-				if sleepErr := c.sleep(loginCtx, retryDelay); sleepErr != nil {
-					break
-				}
+			if sleepErr := c.sleep(ctx, retryDelay); sleepErr != nil {
+				return "", setErrorAttempts(transportError("transport error: "+sleepErr.Error()), submitted)
 			}
 			continue
 		}
-
-		encrypted, encErr := EmtTradeEncrypt(password)
-		if encErr != nil {
-			e := asError(encErr)
-			e.LoginAttempts = submitted
-			return "", e
-		}
-		form := FormData{
-			{Name: "userId", Value: username},
-			{Name: "password", Value: encrypted},
-			{Name: "randNumber", Value: FormatFloat(randomNum)},
-			{Name: "identifyCode", Value: code},
-			{Name: "duration", Value: strconv.Itoa(duration)},
-			{Name: "authCode", Value: ""},
-			{Name: "type", Value: "Z"},
-			{Name: "secInfo", Value: ""},
-		}
-		req, reqErr := c.newRequest(loginCtx, http.MethodPost, c.endpoints.Login(), form, []headerKV{
-			{name: "X-Requested-With", value: "XMLHttpRequest"},
-			{name: "Referer", value: c.endpoints.LoginReferer()},
-		})
-		if reqErr != nil {
-			e := asError(reqErr)
-			e.LoginAttempts = submitted
-			return "", e
-		}
-		submitted++
-		resp, sendErr := c.do(c.httpClient, req)
-		if sendErr != nil {
-			e := asError(sendErr)
-			e.LoginAttempts = submitted
-			return "", e
-		}
-		hr, readErr := readHTTPResponse(resp)
-		if readErr != nil {
-			e := asError(readErr)
-			e.LoginAttempts = submitted
-			return "", e
-		}
-		if hr.StatusCode != http.StatusOK {
-			e := httpStatusError(hr.StatusCode, hr.RetryAfter, hr.Body)
-			e.LoginAttempts = submitted
-			if e.Kind == ErrorKindSession {
-				c.clearValidateKey()
-			}
-			return "", e
-		}
-		if loginErr := classifyLoginBody(hr.Body); loginErr != nil {
-			loginErr.LoginAttempts = submitted
-			if loginErr.Kind == ErrorKindSession {
-				c.clearValidateKey()
-				return "", loginErr
-			}
-			lastErr = loginErr
-			consecutiveInvalid = 0
-		} else {
-			validateKey, keyErr := c.getEmValidateKey(loginCtx)
-			if keyErr != nil {
-				e := asError(keyErr)
-				e.LoginAttempts = submitted
-				if e.Kind == ErrorKindSession {
-					c.clearValidateKey()
-				}
-				return "", e
-			}
-			if validateKey != "" {
-				c.setSession(validateKey, username, password)
-				succeeded = true
-				return validateKey, nil
-			}
-			lastErr = loginError(fmt.Sprintf("Login failed for user '%s'. Please check username, password, and captcha.", username))
-			lastErr.LoginAttempts = submitted
-			consecutiveInvalid = 0
-		}
-		if submitted >= maxAttempts {
-			break
-		}
-		if cycle == 7 {
-			break
-		}
-		if sleepErr := c.sleep(loginCtx, retryDelay); sleepErr != nil {
-			break
-		}
+		return "", setErrorAttempts(err, submitted)
 	}
-
-	if submitted == 0 {
-		return "", &Error{Kind: ErrorKindCaptchaUnavailable, Message: "captcha cycles exhausted without submission", LoginAttempts: 0}
+	if lastErr != nil {
+		return "", setErrorAttempts(lastErr, submitted)
 	}
-	msg := "login failed"
-	if lastErr != nil && lastErr.Message != "" {
-		msg = lastErr.Message
-	}
-	return "", &Error{Kind: ErrorKindLogin, Message: msg, LoginAttempts: submitted}
+	err := loginError(fmt.Sprintf("Login failed for user '%s' after %d attempts.", username, maxAttempts))
+	return "", setErrorAttempts(err, submitted)
 }
 
 func (c *Client) LoginWithDuration(ctx context.Context, username, password string, minutes int) (string, error) {
-	return c.loginWithDurationAttempts(ctx, username, password, minutes, 8)
+	return c.loginWithDurationAttempts(ctx, username, password, minutes, c.maxAttempts)
 }
 
 func (c *Client) Login(ctx context.Context, username, password string) (string, error) {
-	return c.LoginWithDuration(ctx, username, password, 1800)
+	return c.LoginWithDuration(ctx, username, password, defaultSessionMinutes)
+}
+
+func (c *Client) LoginWithEnv(ctx context.Context) (string, error) {
+	username := os.Getenv("EM_USERNAME")
+	password := os.Getenv("EM_PASSWORD")
+	if username == "" || password == "" {
+		return "", invalidInputError("EM_USERNAME and EM_PASSWORD must both be set")
+	}
+	return c.Login(ctx, username, password)
 }

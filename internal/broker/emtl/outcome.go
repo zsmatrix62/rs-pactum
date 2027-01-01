@@ -1,11 +1,13 @@
 package emtl
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
 
 // OrderOutcome is the semantic interpretation of a create-order response.
+// Its rules mirror emtl-rs outcome.rs exactly.
 type OrderOutcome struct {
 	Success       bool
 	OrderID       string
@@ -13,121 +15,172 @@ type OrderOutcome struct {
 	OrderNo       string
 	Message       string
 	DateConfirmed bool
+
+	hasOrderDate bool
+	hasOrderNo   bool
+}
+
+// optionString mirrors serde_json's Value::as_str(): only a JSON string
+// (including the empty string) sets Set; null, numbers and other types do not.
+type optionString struct {
+	Set   bool
+	Value string
+}
+
+func (o *optionString) UnmarshalJSON(data []byte) error {
+	o.Set, o.Value = false, ""
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return err
+	}
+	o.Set, o.Value = true, s
+	return nil
+}
+
+// optionalRaw preserves whether a JSON field was present (including null).
+type optionalRaw struct {
+	Set bool
+	Raw json.RawMessage
+}
+
+func (o *optionalRaw) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	o.Raw = append(o.Raw[:0], data...)
+	return nil
 }
 
 type orderDetail struct {
-	Wtrq StringLike `json:"Wtrq"`
-	Wtbh StringLike `json:"Wtbh"`
+	Wtrq optionString `json:"Wtrq"`
+	Wtbh optionString `json:"Wtbh"`
 }
 
 type orderResponse struct {
-	Status  *IntLike          `json:"Status"`
-	Retcode *IntLike          `json:"retcode"`
-	Errcode *IntLike          `json:"Errcode"`
-	Error   FlexString        `json:"error"`
-	Message *FlexString       `json:"Message"`
-	Wtrq    StringLike        `json:"Wtrq"`
-	Wtbh    StringLike        `json:"Wtbh"`
-	Data    []json.RawMessage `json:"Data"`
+	Status  *IntLike        `json:"Status"`
+	Retcode *IntLike        `json:"retcode"`
+	Error   optionalRaw     `json:"error"`
+	Data    json.RawMessage `json:"Data"`
+	Wtrq    optionString    `json:"Wtrq"`
+	Wtbh    optionString    `json:"Wtbh"`
 }
 
+func intLikeIsZero(v *IntLike) bool {
+	return v != nil && v.Valid && v.Value == 0
+}
+
+func (o *OrderOutcome) orderNoPresent() bool {
+	return o.hasOrderNo || o.OrderNo != ""
+}
+
+// NeedsDateLookup reports whether a successful order has a Wtbh but no
+// trustworthy Wtrq yet.
 func (o *OrderOutcome) NeedsDateLookup() bool {
-	return o.Success && o.OrderNo != "" && !o.DateConfirmed
+	return o.Success && o.orderNoPresent() && !o.DateConfirmed
 }
 
-// FillDateFromOrders fills OrderDate/OrderID only when exactly one order row
-// matches OrderNo. Zero or multiple matching rows leave the outcome unchanged.
+// FillDateFromOrders fills OrderDate/OrderID from the first matching order row,
+// mirroring emtl-rs OrderOutcome::fill_date_from_orders.
 func (o *OrderOutcome) FillDateFromOrders(rows []OrderRow) bool {
-	if o.DateConfirmed || o.OrderNo == "" {
+	if o.DateConfirmed {
+		return true
+	}
+	if !o.orderNoPresent() {
 		return false
 	}
-	matchCount := 0
-	var date string
+	var match *OrderRow
 	for i := range rows {
-		no := rows[i].Wtbh.Trim()
-		if no != o.OrderNo {
-			continue
+		if string(rows[i].Wtbh) == o.OrderNo {
+			match = &rows[i]
+			break
 		}
-		matchCount++
-		if matchCount > 1 {
-			return false
-		}
-		date = rows[i].Wtrq.Trim()
 	}
-	if matchCount != 1 || date == "" {
+	if match == nil {
+		return false
+	}
+	date := string(match.Wtrq)
+	if date == "" {
 		return false
 	}
 	o.OrderDate = date
 	o.DateConfirmed = true
+	o.hasOrderDate = true
 	o.OrderID = date + "_" + o.OrderNo
 	return true
 }
 
-// parseOrderOutcome parses a create-order JSON body. Explicit rejections are
-// represented as Success=false outcomes, while session expiry/decode failures
-// are returned as errors.
+func compactJSON(raw []byte) string {
+	var b bytes.Buffer
+	if err := json.Compact(&b, raw); err != nil {
+		return string(bytes.TrimSpace(raw))
+	}
+	return b.String()
+}
+
+// parseOrderOutcome parses a create-order JSON body like
+// OrderOutcome::from_response. Status:-1/-2 are normally caught earlier by
+// checkResp, but direct callers still get the same pure outcome rules.
 func parseOrderOutcome(data []byte) (*OrderOutcome, error) {
-	if len(strings.TrimSpace(string(data))) == 0 {
-		return nil, decodeError("empty create-order response")
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return nil, decodeError("invalid JSON response")
+	}
+	if trimmed[0] != '{' {
+		return &OrderOutcome{Success: false, Message: "Order creation failed"}, nil
 	}
 	var resp orderResponse
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, decodeError("invalid JSON response: " + err.Error())
+	if err := json.Unmarshal(trimmed, &resp); err != nil {
+		return nil, decodeError("invalid JSON response")
 	}
-	if resp.Status != nil && resp.Status.Valid && resp.Status.Value == -2 {
-		return nil, sessionError("Session expired, please login again")
-	}
-	if resp.Retcode != nil && resp.Retcode.Valid && resp.Retcode.Value == -2 {
-		return nil, sessionError("Session expired, please login again")
-	}
-
-	errcodeOK := resp.Errcode == nil || !resp.Errcode.Valid || resp.Errcode.Value == 0
-	statusPresent := resp.Status != nil && resp.Status.Valid
-	retcodePresent := resp.Retcode != nil && resp.Retcode.Valid
-	statusOK := !statusPresent || resp.Status.Value == 0
-	retcodeOK := !retcodePresent || resp.Retcode.Value == 0
-	success := errcodeOK && (statusPresent || retcodePresent) && statusOK && retcodeOK
-
-	message := strings.TrimSpace(string(resp.Error))
-	if message == "" && resp.Message != nil {
-		message = strings.TrimSpace(string(*resp.Message))
-	}
-	if message == "" {
-		if success {
-			message = "Order created successfully"
-		} else {
-			message = "Order creation failed"
-		}
-	}
-
-	if !success {
-		return &OrderOutcome{Success: false, Message: message}, nil
-	}
+	success := intLikeIsZero(resp.Status) || intLikeIsZero(resp.Retcode)
 
 	var detail orderDetail
+	usedData := false
 	if len(resp.Data) > 0 {
-		if err := json.Unmarshal(resp.Data[0], &detail); err != nil {
-			return nil, decodeError("invalid order detail: " + err.Error())
+		var items []json.RawMessage
+		if err := json.Unmarshal(resp.Data, &items); err == nil && len(items) > 0 {
+			_ = json.Unmarshal(items[0], &detail)
+			usedData = true
 		}
-	} else {
+	}
+	if !usedData {
 		detail.Wtrq = resp.Wtrq
 		detail.Wtbh = resp.Wtbh
 	}
 
-	orderDate := detail.Wtrq.Trim()
-	orderNo := detail.Wtbh.Trim()
-	dateConfirmed := orderDate != ""
+	message := ""
+	if resp.Error.Set {
+		raw := bytes.TrimSpace(resp.Error.Raw)
+		if len(raw) > 0 && raw[0] == '"' {
+			if err := json.Unmarshal(raw, &message); err != nil {
+				message = compactJSON(raw)
+			}
+		} else {
+			message = compactJSON(raw)
+		}
+	} else if success {
+		message = "Order created successfully"
+	} else {
+		message = "Order creation failed"
+	}
+
+	orderDate, orderNo := detail.Wtrq.Value, detail.Wtbh.Value
+	dateConfirmed := detail.Wtrq.Set
 	orderID := ""
-	if orderDate != "" && orderNo != "" {
+	if detail.Wtrq.Set && detail.Wtbh.Set && orderDate != "" && orderNo != "" {
 		orderID = orderDate + "_" + orderNo
 	}
 	return &OrderOutcome{
-		Success:       true,
+		Success:       success,
 		OrderID:       orderID,
 		OrderDate:     orderDate,
 		OrderNo:       orderNo,
 		Message:       message,
 		DateConfirmed: dateConfirmed,
+		hasOrderDate:  detail.Wtrq.Set,
+		hasOrderNo:    detail.Wtbh.Set,
 	}, nil
 }
 
@@ -137,12 +190,12 @@ type CancelOutcome struct {
 	Message string
 }
 
-// CancelOutcomeFromResponse classifies the upstream cancel message. Failure
-// keywords take precedence over success keywords; empty text is a failure.
+// CancelOutcomeFromResponse mirrors emtl-rs CancelOutcome::from_response:
+// failure keywords take precedence; success needs an explicit success keyword.
 func CancelOutcomeFromResponse(text string) CancelOutcome {
 	lower := strings.ToLower(text)
 	failed := false
-	for _, kw := range []string{"失败", "错误", "无法", "不能", "未成功", "已成交", "不存在", "部分成交后撤单"} {
+	for _, kw := range []string{"失败", "错误", "无法", "不能", "已成交", "不存在"} {
 		if strings.Contains(text, kw) {
 			failed = true
 			break

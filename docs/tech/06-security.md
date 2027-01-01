@@ -49,10 +49,10 @@
 - **调用方限流**：进程内令牌桶（自实现小滑窗/令牌桶 + 注入 `clock.Clock`，不新增外部依赖）；默认 60 req/min、burst 20（可配置，config 校验上下界）；超限返回 `429 RATE_LIMITED` + `Retry-After`（整数秒向上取整）；`GET /events` 使用独立可配置桶（默认 600 req/min，按路由选桶）；登录接口另有每调用方登录请求桶；按 IP 预限流仅对配置的可信代理取最右侧非信任跳解析 `X-Forwarded-For`，否则忽略该头；健康端点免鉴权/免限流；429 由限流中间件产生，登录失败冷却的 429 由 account 返回 typed error 经 api 映射（带 `Retry-After`）；共享出口 NAT 下 IP 桶可配得比调用方宽。
 - **登录失败预算（account 在账户锁内唯一持有）**：
   - **券商侧总尝试预算键 = `(broker_type, identity_fingerprint)`（全局、不含 caller）**——同一券商身份被多个调用方共享，防叠加刷锁；另设每调用方的登录接口请求限流（令牌桶）防轮换身份绕过。
-  - **只有真实发往券商登录 POST 的尝试计入**：每周期提交一次验证码/密码即计 1 次（`LoginAttempts` 由 adapter 回报），`CaptchaFailed`/`LoginFailed` 不可区分、**统一计入**；`Renew` 的 `CheckSession` 探测不计，但触发的 `LoginWithDuration` 实际提交计入。**OCR 空/无效输出、图片格式/解码失败、solver 未配置或运行中不可用均未产生真实券商尝试（或只计已提交部分），不计未提交部分**。
+  - **只有真实发往券商登录 POST 的尝试计入**：每周期提交一次验证码/密码即计 1 次（`LoginAttempts` 由 adapter 回报），`CaptchaFailed`/`LoginFailed` 不可区分、**统一计入**；`Renew` 的 `CheckSession` 探测不计，但触发的 `LoginWithDuration` 实际提交计入。**验证码 GET/解析失败、solver 报错或未配置发生在登录 POST 之前，未产生真实券商尝试、不计不提交部分；solver 输出原样提交（含空/非 4 位），上游拒绝即计 1 次真实 POST（`emtl-rs` 语义）**。
   - 单次自动登录最多 8 周期且实际提交次数受 `LoginRequest.MaxAttempts` 截断：`min(8, M-已累计, N-(已累计 mod N))`（mod=0 取 N，至少 1），确保单次调用不跨 N 冷却边界或 M 上限；显式重开允许尝试，上限 `min(8,N)`（仍受冷却/限速）。
   - 连续失败 N 次（默认 5，可配置）→ 指数冷却（默认 1m 起翻倍，封顶 15m）；冷却期内拒绝并返回 `429 RATE_LIMITED` + `Retry-After`；登录成功清零；达**硬上限 M 次（默认 20）**→ 停止自动重试，置 `offline_reason=auth_failed`；下游显式重开（同调用方/身份/凭据，仍受冷却与限速）成功可清零解除；不提供接口/手工改库解锁。
-  - `offline` 自动重登/重开服从同一总预算；`CaptchaFailed`（真实提交后识别码/密码错）对外返回 `422 ACCOUNT_LOGIN_FAILED`（或 429 冷却），不泄露验证码/密码错差异。**OCR 未配置/`UnavailableSolver` → `config_error` 离线、不进入预算、不自动重试**（配置 solver 后重启/重开）；**solver 运行中不可用/超时/输出无效 → `solver_unavailable` 离线、退避 1m–15m 自动重试、不进入券商登录预算、不置硬锁、不影响其他账户/妙想/`/readyz`**。
+  - `offline` 自动重登/重开服从同一总预算；`CaptchaFailed`（真实提交后识别码/密码错）对外返回 `422 ACCOUNT_LOGIN_FAILED`（或 429 冷却），不泄露验证码/密码错差异。**OCR 未配置/`UnavailableSolver` → `config_error` 离线、不进入预算、不自动重试**（配置 solver 后重启/重开）；**solver 运行中不可用/超时/`ErrTransient` → `solver_unavailable` 离线、退避 1m–15m 自动重试、不进入券商登录预算、不置硬锁、不影响其他账户/妙想/`/readyz`；其他 solver `ErrorKindCaptcha` 立即中止登录（无 POST，`LoginAttempts=0`）**。
   - **调用券商 Login 前先做指纹查重**：身份已归属其他调用方 → 直接 `409 ACCOUNT_CONFLICT`，不调用券商登录（避免泄露/白耗尝试）；同调用方同身份重开才校验凭据并计入预算。
   - 限流/冷却/连续计数内存表设**容量上限（默认 10k 条）+ 空闲 TTL 清理**（与冷却同量级）；满时先清过期再淘汰最旧；登录按 IP 桶另设容量上限。**登录失败硬锁持久化**：每次真实尝试失败后由 account 用短事务更新 `accounts.login_failed_attempts`（不持 DB 事务调券商；adapter 回报实际尝试次数），达 M 或 `AuthFailed` 写 `login_locked_at`；登录成功清零两列；重启后 `login_locked_at` 非空的账户保持 `offline/auth_failed`、**不自动重登**（不绕过硬上限）；仅显式重开凭据成功解除。首次开户尚未建行时的失败仅在内存预算内计数（无自动重试）。阈值集中 `config` 校验。
 
@@ -80,4 +80,4 @@
 - **限流/锁号**：假时钟验证令牌桶、连续总登录尝试（含每次验证码换图）达阈值冷却、硬上限停止自动重试、多调用方同身份共享预算、冷却期内 429 带 `Retry-After`、`Renew` 探测不计而 Login 计入、指纹查重先于券商登录、容量上限/TTL 淘汰、可信代理 XFF 解析、`Retry-After` 向上取整。
 - **Canary 脱敏测试**：唯一哨兵串作为 API Key/密码/**密文及其 base64** 触发正常、校验失败、登录失败、券商报错、panic、审计截断、轮换等路径，断言日志/错误响应/审计/事件**按路径列出禁止值**（哨兵、完整 Authorization 值、密文、API Key），不把合法错误文案中的固定词作为断言；`Credential` 格式化输出掩码；panic recover 路径不泄漏哨兵/请求头。
 - **轮换竞态**：`ReencryptSecret` 密文 CAS 与并发重开/并发 rekey、key_id 列/密文头不一致跳过、CAS 0 行重读、旧 key 保留窗口（备份保留期+恢复演练周期）。
-- **OCR**：拆分测试——真实提交后 `CaptchaFailed` 按 `LoginAttempts` 计入预算/冷却/硬锁并返回 422/429；空/无效输出不提交、不计预算、不写失败计数；未配置走 `config_error` 不耗预算不自动重试；运行中不可用/超时/熔断走 `solver_unavailable` 暂态退避不计预算；`MaxAttempts` 截断不跨 N/M；日志/错误不含验证码图/识别码/原文（实现见 `10-ocr.md`）。
+- **OCR**：拆分测试——真实提交后 `CaptchaFailed` 按 `LoginAttempts` 计入预算/冷却/硬锁并返回 422/429（solver 输出原样提交，空/非法识别码也按真实 POST 计 1）；验证码 GET/solver 错误不 POST、不计预算、不写失败计数；未配置走 `config_error` 不耗预算不自动重试；solver `ErrTransient`/超时走 `solver_unavailable` 暂态退避不计预算；`MaxAttempts` 截断不跨 N/M；日志/错误不含验证码图/识别码/原文（实现见 `10-ocr.md`）。

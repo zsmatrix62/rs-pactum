@@ -2,7 +2,6 @@ package emtl
 
 import (
 	"net/http"
-	"net/url"
 	"strings"
 )
 
@@ -62,21 +61,20 @@ type Endpoints struct {
 	Host    string
 }
 
+const (
+	baseOrigin   = "https://jywg.18.cn"
+	baseHost     = "jywg.18.cn"
+	loginReferer = "https://jywg.18.cn/Login?el=1&clear=&returl=%2fTrade%2fBuy"
+)
+
 func newEndpoints(base string) Endpoints {
-	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	base = strings.TrimRight(base, "/")
 	if base == "" {
 		base = JYWGBase
 	}
-	origin := base
-	host := ""
-	if u, err := url.Parse(base); err == nil && u.Scheme != "" && u.Host != "" {
-		origin = u.Scheme + "://" + u.Host
-		host = u.Host
-	} else {
-		origin = JYWGBase
-		host = strings.TrimPrefix(strings.TrimPrefix(JYWGBase, "https://"), "http://")
-	}
-	return Endpoints{BaseURL: base, Origin: origin, Host: host}
+	// Match emtl-rs: Origin/Host stay pinned to production even when the
+	// base URL is redirected to a reverse proxy or test server.
+	return Endpoints{BaseURL: base, Origin: baseOrigin, Host: baseHost}
 }
 
 func (e Endpoints) Captcha() string {
@@ -84,7 +82,7 @@ func (e Endpoints) Captcha() string {
 }
 
 func (e Endpoints) Login() string {
-	return e.BaseURL + "/Login/AuthenticationSec"
+	return e.BaseURL + "/Login/Authentication?validatekey="
 }
 
 func (e Endpoints) TradeBuy() string {
@@ -92,7 +90,7 @@ func (e Endpoints) TradeBuy() string {
 }
 
 func (e Endpoints) LoginReferer() string {
-	return e.BaseURL + "/Login?el=1&clear=&returl=%2fTrade%2fBuy"
+	return loginReferer
 }
 
 func (e Endpoints) Query(tag Tag) string {

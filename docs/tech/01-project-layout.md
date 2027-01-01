@@ -160,7 +160,7 @@ type BrokerError struct {
 - `Submit` 发送后超时/断连/解码失败 → `BrokerError{Kind: Transport|Decode, MaybeSent: true}` → 引擎置 `unknown`，不重发。
 - `Cancel` 发送后超时/断连/解码失败同样 `MaybeSent=true`：引擎不把撤单失败当终态，也不直接当未发送（先查询委托状态，按 `05` 收敛）。
 - EMTL `Status=-2`（会话过期，可判定未受理）由适配器重登后重发一次；仍失败以 `SessionExpired` 返回（可判定未受理）。
-- 错误分类与 `emtl-rs` `ErrorKind` 逐类映射（保留 `Captcha`/`Crypto`/`Other` 分类，不合并成模糊项）；`AuthFailed`（凭据无效/账号被锁）停止自动重试，`CaptchaFailed`/`RateLimited`/暂时性错误退避重试。`CaptchaFailed`（真实提交后验证码/密码错）由 account 按 `LoginAttempts` 计入登录预算/硬锁；`CaptchaUnavailable`（OCR solver 运行中不可用/输出无效，未提交或已提交部分）映射 `offline_reason=solver_unavailable`、退避自动重试，未提交部分不计预算；`InvalidInput`（solver 未配置）映射 `config_error` 不耗预算不自动重试。
+- 错误分类与 `emtl-rs` `ErrorKind` 逐类映射（保留 `Captcha`/`Crypto`/`Other` 分类，不合并成模糊项）；`AuthFailed`（凭据无效/账号被锁）停止自动重试，`CaptchaFailed`/`RateLimited`/暂时性错误退避重试。`CaptchaFailed`（真实提交后验证码/密码错）由 account 按 `LoginAttempts` 计入登录预算/硬锁；`CaptchaUnavailable`（OCR solver `ErrTransient`/超时/运行中不可用，未提交）映射 `offline_reason=solver_unavailable`、退避自动重试，未提交不计预算；solver 输出原样提交（空/非法也按真实 POST 计 `CaptchaFailed`）；`InvalidInput`（solver 未配置）映射 `config_error` 不耗预算不自动重试。
 - 妙想限频在适配器内按 2s→30s 退避；向引擎暴露 `RateLimited`（含 `RetryAfter`）。
 
 ### EMTL 与妙想实现边界

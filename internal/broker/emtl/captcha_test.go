@@ -23,19 +23,6 @@ func TestValidateCaptchaImage(t *testing.T) {
 	}
 }
 
-func TestValidCaptchaCode(t *testing.T) {
-	for _, ok := range []string{"1234", "AB12", "aBcDe6"} {
-		if !validCaptchaCode(ok) {
-			t.Errorf("%q should be valid", ok)
-		}
-	}
-	for _, bad := range []string{"", "123", "1234567", "12-4", "验证码"} {
-		if validCaptchaCode(bad) {
-			t.Errorf("%q should be invalid", bad)
-		}
-	}
-}
-
 func TestFixedAndUnavailableSolvers(t *testing.T) {
 	code, err := FixedCodeSolver{Code: "AB12"}.Solve(context.Background(), nil)
 	if err != nil || code != "AB12" {

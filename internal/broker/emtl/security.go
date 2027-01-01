@@ -2,6 +2,7 @@ package emtl
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -65,6 +66,17 @@ func CheckMarket(market string) error {
 func CheckTradeType(tradeType string) error {
 	if tradeType != "B" && tradeType != "S" {
 		return invalidInputError(fmt.Sprintf("买卖方向 %q 不合法，只能是 B 或 S", tradeType))
+	}
+	return nil
+}
+
+// CheckPrice enforces Rust check_price: finite and strictly positive.
+func CheckPrice(price float64) error {
+	if math.IsNaN(price) || math.IsInf(price, 0) {
+		return invalidInputError("委托价格必须是有限数")
+	}
+	if price <= 0 {
+		return invalidInputError("委托价格必须大于 0")
 	}
 	return nil
 }

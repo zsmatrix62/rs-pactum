@@ -74,16 +74,3 @@ func ValidateCaptchaImage(data []byte) error {
 	}
 	return nil
 }
-
-func validCaptchaCode(code string) bool {
-	if len(code) < 4 || len(code) > 6 {
-		return false
-	}
-	for i := 0; i < len(code); i++ {
-		c := code[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-			return false
-		}
-	}
-	return true
-}

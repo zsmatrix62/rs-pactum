@@ -24,7 +24,7 @@ func TestLoginSuccessFormHeadersCookieAndNoCaptchaCookie(t *testing.T) {
 	var sleeps []time.Duration
 	a := NewAdapter(Config{BaseURL: srv.URL, Captcha: FixedCodeSolver{Code: "AB12"}, Sleep: noopSleep(&sleeps)})
 	state, err := a.Login(context.Background(), broker.LoginRequest{
-		Credential:  broker.Credential{Username: "user1", Password: "pass123"},
+		Credential:  broker.Credential{Username: "  user1  ", Password: "  pass123  "},
 		MaxAttempts: 1,
 	})
 	if err != nil {
@@ -53,11 +53,14 @@ func TestLoginSuccessFormHeadersCookieAndNoCaptchaCookie(t *testing.T) {
 	if captcha.XRW != "" || captcha.ContentType != "" {
 		t.Fatalf("captcha extra headers: %+v", captcha)
 	}
+	if captcha.Host != baseHost || captcha.Origin != baseOrigin || captcha.UserAgent != userAgent {
+		t.Fatalf("captcha base headers: %+v", captcha)
+	}
 	u := strings.TrimPrefix(captcha.Query, "randNum=")
 	if !strings.Contains(u, ".") {
 		t.Fatalf("randNumber should be float formatted: %q", u)
 	}
-	if login.Method != "POST" || login.Path != "/Login/AuthenticationSec" || login.Query != "" {
+	if login.Method != "POST" || login.Path != "/Login/Authentication" || login.Query != "validatekey=" {
 		t.Fatalf("login request: %+v", login)
 	}
 	wantOrder := []string{"userId", "password", "randNumber", "identifyCode", "duration", "authCode", "type", "secInfo"}
@@ -65,7 +68,7 @@ func TestLoginSuccessFormHeadersCookieAndNoCaptchaCookie(t *testing.T) {
 		t.Fatalf("login field order = %v, want %v", login.Order, wantOrder)
 	}
 	if login.Form["userId"] != "user1" || login.Form["identifyCode"] != "AB12" ||
-		login.Form["duration"] != "1800" || login.Form["authCode"] != "" ||
+		login.Form["duration"] != "180" || login.Form["authCode"] != "" ||
 		login.Form["type"] != "Z" || login.Form["secInfo"] != "" {
 		t.Fatalf("login form = %+v", login.Form)
 	}
@@ -79,14 +82,11 @@ func TestLoginSuccessFormHeadersCookieAndNoCaptchaCookie(t *testing.T) {
 	if login.XRW != "XMLHttpRequest" || !strings.HasPrefix(login.ContentType, "application/x-www-form-urlencoded") {
 		t.Fatalf("login headers: %+v", login)
 	}
-	if login.Referer != srv.URL+"/Login?el=1&clear=&returl=%2fTrade%2fBuy" {
+	if login.Referer != "https://jywg.18.cn/Login?el=1&clear=&returl=%2fTrade%2fBuy" {
 		t.Fatalf("referer = %q", login.Referer)
 	}
-	if login.Origin != srv.URL || login.Host != strings.TrimPrefix(srv.URL, "http://") {
-		t.Fatalf("origin/host = %q %q", login.Origin, login.Host)
-	}
-	if login.UserAgent != userAgent {
-		t.Fatalf("ua = %q", login.UserAgent)
+	if login.Origin != "https://jywg.18.cn" || login.Host != "jywg.18.cn" || login.UserAgent != userAgent {
+		t.Fatalf("headers = %+v", login)
 	}
 	if trade.Method != "GET" || trade.Path != "/Trade/Buy" || !hasCookie(trade.Cookie, "EM_SESSION", "sess1") {
 		t.Fatalf("trade page request: %+v", trade)
@@ -104,7 +104,7 @@ func TestLoginMaxAttemptsTruncatesPostsAndSleeps(t *testing.T) {
 				case "/Login/YZM":
 					w.Header().Set("Content-Type", "image/png")
 					_, _ = w.Write(png)
-				case "/Login/AuthenticationSec":
+				case "/Login/Authentication":
 					writeJSON(w, `{"Status":"-1","Message":"您输入的信息有误，请重新输入!"}`)
 				default:
 					http.NotFound(w, r)
@@ -124,14 +124,15 @@ func TestLoginMaxAttemptsTruncatesPostsAndSleeps(t *testing.T) {
 			if be.Kind != broker.ErrCaptchaFailed || be.MaybeSent || be.LoginAttempts != maxAttempts {
 				t.Fatalf("broker error = %+v", be)
 			}
-			if got := log.countPath("/Login/AuthenticationSec"); got != maxAttempts {
+			if got := log.countPath("/Login/Authentication"); got != maxAttempts {
 				t.Fatalf("POST count = %d, want %d", got, maxAttempts)
 			}
 			if got := log.countPath("/Login/YZM"); got != maxAttempts {
 				t.Fatalf("YZM count = %d, want %d", got, maxAttempts)
 			}
-			if len(sleeps) != maxAttempts-1 {
-				t.Fatalf("sleep count = %d, want %d", len(sleeps), maxAttempts-1)
+			// Rust sleeps after every failed attempt, including the last one.
+			if len(sleeps) != maxAttempts {
+				t.Fatalf("sleep count = %d, want %d", len(sleeps), maxAttempts)
 			}
 			for _, d := range sleeps {
 				if d != 300*time.Millisecond {
@@ -150,7 +151,7 @@ func TestLoginMissingValidateKeyRetries(t *testing.T) {
 		switch r.URL.Path {
 		case "/Login/YZM":
 			_, _ = w.Write(png)
-		case "/Login/AuthenticationSec":
+		case "/Login/Authentication":
 			http.SetCookie(w, &http.Cookie{Name: "EM_SESSION", Value: "s", Path: "/"})
 			writeJSON(w, `{"Status":0}`)
 		case "/Trade/Buy":
@@ -164,7 +165,7 @@ func TestLoginMissingValidateKeyRetries(t *testing.T) {
 	if be.Kind != broker.ErrCaptchaFailed || be.LoginAttempts != 2 || be.MaybeSent {
 		t.Fatalf("err = %+v", be)
 	}
-	if log.countPath("/Login/AuthenticationSec") != 2 || log.countPath("/Trade/Buy") != 2 {
+	if log.countPath("/Login/Authentication") != 2 || log.countPath("/Trade/Buy") != 2 {
 		t.Fatalf("paths: %+v", log.all())
 	}
 	if a.SessionState().Status != broker.SessionOffline {
@@ -172,42 +173,41 @@ func TestLoginMissingValidateKeyRetries(t *testing.T) {
 	}
 }
 
-func TestLoginInvalidOutputsDoNotSubmitAndAbortAfter3(t *testing.T) {
+func TestLoginSubmitsSolverCodeUnchanged(t *testing.T) {
 	png := tinyPNG(t)
-	for _, tc := range []struct {
-		name  string
-		code  string
-		image []byte
-	}{
-		{"empty-code", "", png},
-		{"whitespace-code", "   ", png},
-		{"bad-chars", "AB-12", png},
-		{"too-long", "ABCDEFG", png},
-		{"bad-image", "AB12", []byte("not an image")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	codes := []string{"", "   ", "AB-12", "ABCDEFG", "5i27"}
+	for _, code := range codes {
+		t.Run(fmt.Sprintf("code-%q", code), func(t *testing.T) {
 			log := &reqLog{}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				log.add(recordRequest(r))
-				if r.URL.Path == "/Login/YZM" {
-					_, _ = w.Write(tc.image)
-					return
+				switch r.URL.Path {
+				case "/Login/YZM":
+					w.Header().Set("Content-Type", "image/png")
+					_, _ = w.Write(png)
+				case "/Login/Authentication":
+					writeJSON(w, `{"Status":-1,"Message":"bad"}`)
+				default:
+					http.NotFound(w, r)
 				}
-				http.NotFound(w, r)
 			}))
 			defer srv.Close()
 			var sleeps []time.Duration
-			a := NewAdapter(Config{BaseURL: srv.URL, Captcha: FixedCodeSolver{Code: tc.code}, Sleep: noopSleep(&sleeps)})
-			_, err := a.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{Username: "u", Password: "p"}, MaxAttempts: 8})
+			a := NewAdapter(Config{BaseURL: srv.URL, Captcha: FixedCodeSolver{Code: code}, Sleep: noopSleep(&sleeps)})
+			_, err := a.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{Username: "u", Password: "p"}, MaxAttempts: 1})
 			be := err.(*broker.BrokerError)
-			if be.Kind != broker.ErrCaptchaUnavailable || be.LoginAttempts != 0 || be.MaybeSent {
+			if be.Kind != broker.ErrCaptchaFailed || be.LoginAttempts != 1 {
 				t.Fatalf("err = %+v", be)
 			}
-			if log.countPath("/Login/AuthenticationSec") != 0 {
-				t.Fatal("invalid output must not POST")
+			reqs := log.all()
+			if len(reqs) != 2 || reqs[1].Path != "/Login/Authentication" {
+				t.Fatalf("requests: %+v", reqs)
 			}
-			if log.countPath("/Login/YZM") != 3 || len(sleeps) != 2 {
-				t.Fatalf("YZM=%d sleeps=%d", log.countPath("/Login/YZM"), len(sleeps))
+			if reqs[1].Form["identifyCode"] != code {
+				t.Fatalf("identifyCode = %q, want %q", reqs[1].Form["identifyCode"], code)
+			}
+			if len(sleeps) != 1 {
+				t.Fatalf("sleeps = %d, want 1", len(sleeps))
 			}
 		})
 	}
@@ -223,6 +223,7 @@ func TestLoginSolverUnavailableAndTransient(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.add(recordRequest(r))
 		if r.URL.Path == "/Login/YZM" {
+			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(png)
 			return
 		}
@@ -236,21 +237,45 @@ func TestLoginSolverUnavailableAndTransient(t *testing.T) {
 	if be.Kind != broker.ErrInvalidInput || be.LoginAttempts != 0 || be.MaybeSent {
 		t.Fatalf("unavailable err = %+v", be)
 	}
-	if len(log.all()) != 0 {
-		t.Fatalf("unavailable solver should not touch network: %+v", log.all())
+	// Rust still fetches a captcha image before invoking the solver.
+	if log.countPath("/Login/YZM") != 1 || log.countPath("/Login/Authentication") != 0 {
+		t.Fatalf("requests = %+v", log.all())
 	}
 
-	a = NewAdapter(Config{BaseURL: srv.URL, Captcha: errSolver{err: fmt.Errorf("%w: timeout", ErrTransient)}, Sleep: noopSleep(nil)})
+	log = &reqLog{}
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(recordRequest(r))
+		if r.URL.Path == "/Login/YZM" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv2.Close()
+
+	a = NewAdapter(Config{BaseURL: srv2.URL, Captcha: errSolver{err: fmt.Errorf("%w: timeout", ErrTransient)}, Sleep: noopSleep(nil)})
 	_, err = a.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{Username: "u", Password: "p"}, MaxAttempts: 8})
 	be = err.(*broker.BrokerError)
 	if be.Kind != broker.ErrCaptchaUnavailable || be.LoginAttempts != 0 || be.MaybeSent {
 		t.Fatalf("transient err = %+v", be)
 	}
-	if log.countPath("/Login/AuthenticationSec") != 0 {
+	if log.countPath("/Login/Authentication") != 0 {
 		t.Fatal("transient solver must not POST")
 	}
 
-	a = NewAdapter(Config{BaseURL: srv.URL, Captcha: errSolver{err: ErrUnavailable}})
+	log = &reqLog{}
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(recordRequest(r))
+		if r.URL.Path == "/Login/YZM" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv3.Close()
+	a = NewAdapter(Config{BaseURL: srv3.URL, Captcha: errSolver{err: ErrUnavailable}})
 	_, err = a.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{Username: "u", Password: "p"}})
 	be = err.(*broker.BrokerError)
 	if be.Kind != broker.ErrInvalidInput || be.LoginAttempts != 0 {
@@ -258,36 +283,59 @@ func TestLoginSolverUnavailableAndTransient(t *testing.T) {
 	}
 }
 
+func TestLoginBrokenSolverAbortsWithoutPost(t *testing.T) {
+	png := tinyPNG(t)
+	log := &reqLog{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(recordRequest(r))
+		if r.URL.Path == "/Login/YZM" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	b := NewClient(Config{BaseURL: srv.URL, Captcha: errSolver{err: errors.New("ocr exploded")}})
+	_, err := b.Login(context.Background(), "alice", "hunter2")
+	if err == nil || !strings.Contains(err.Error(), "ocr exploded") {
+		t.Fatalf("err = %v", err)
+	}
+	if log.countPath("/Login/Authentication") != 0 {
+		t.Fatalf("solver failure must not POST: %+v", log.all())
+	}
+}
+
 func TestLoginHTTP429And500(t *testing.T) {
 	png := tinyPNG(t)
-	for _, tc := range []struct {
-		status      int
-		wantKind    broker.ErrorKind
-		retryAfter  time.Duration
-		headerValue string
-	}{
-		{429, broker.ErrRateLimited, 7 * time.Second, "7"},
-		{500, broker.ErrBrokerAPI, 0, ""},
-	} {
-		t.Run(fmt.Sprintf("status-%d", tc.status), func(t *testing.T) {
+	for _, status := range []int{429, 500} {
+		t.Run(fmt.Sprintf("status-%d", status), func(t *testing.T) {
+			log := &reqLog{}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				log.add(recordRequest(r))
 				switch r.URL.Path {
 				case "/Login/YZM":
+					w.Header().Set("Content-Type", "image/png")
 					_, _ = w.Write(png)
-				case "/Login/AuthenticationSec":
-					if tc.headerValue != "" {
-						w.Header().Set("Retry-After", tc.headerValue)
+				case "/Login/Authentication":
+					if status == http.StatusTooManyRequests {
+						w.Header().Set("Retry-After", "7")
 					}
-					w.WriteHeader(tc.status)
+					w.WriteHeader(status)
 					_, _ = io.WriteString(w, "busy")
 				}
 			}))
 			defer srv.Close()
-			a := NewAdapter(Config{BaseURL: srv.URL, Captcha: FixedCodeSolver{Code: "AB12"}, Sleep: noopSleep(nil)})
-			_, err := a.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{Username: "u", Password: "p"}, MaxAttempts: 8})
+			var sleeps []time.Duration
+			a := NewAdapter(Config{BaseURL: srv.URL, Captcha: FixedCodeSolver{Code: "AB12"}, Sleep: noopSleep(&sleeps)})
+			_, err := a.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{Username: "u", Password: "p"}, MaxAttempts: 2})
 			be := err.(*broker.BrokerError)
-			if be.Kind != tc.wantKind || be.LoginAttempts != 1 || be.MaybeSent || (tc.retryAfter > 0 && be.RetryAfter != tc.retryAfter) {
+			// Rust converts login Api errors (including HTTP non-200) to LoginFailed and retries.
+			if be.Kind != broker.ErrCaptchaFailed || be.LoginAttempts != 2 || be.MaybeSent {
 				t.Fatalf("err = %+v", be)
+			}
+			if log.countPath("/Login/Authentication") != 2 || len(sleeps) != 2 {
+				t.Fatalf("posts=%d sleeps=%d", log.countPath("/Login/Authentication"), len(sleeps))
 			}
 		})
 	}
@@ -335,6 +383,32 @@ func TestLoginRequiredForSessionOperations(t *testing.T) {
 	}
 }
 
+func TestLoginEnvFallback(t *testing.T) {
+	png := tinyPNG(t)
+	log := &reqLog{}
+	srv := httptest.NewServer(loginSuccessMux(t, log, png, "K"))
+	defer srv.Close()
+	t.Setenv("EM_USERNAME", "env-user")
+	t.Setenv("EM_PASSWORD", "env-pass")
+	c := NewClient(Config{BaseURL: srv.URL, Captcha: FixedCodeSolver{Code: "1234"}, Sleep: noopSleep(nil)})
+	if _, err := c.Login(context.Background(), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	reqs := log.all()
+	var loginReq *recReq
+	for i := range reqs {
+		if reqs[i].Path == "/Login/Authentication" {
+			loginReq = &reqs[i]
+		}
+	}
+	if loginReq == nil || loginReq.Form["userId"] != "env-user" || strings.Contains(loginReq.RawBody, "env-pass") {
+		t.Fatalf("login request = %+v", loginReq)
+	}
+	if c.Username() != "env-user" {
+		t.Fatalf("username = %q", c.Username())
+	}
+}
+
 func TestRenewCheckSessionBehaviour(t *testing.T) {
 	png := tinyPNG(t)
 	newLoginServer := func(assetHandler func(w http.ResponseWriter, r *http.Request), key string) (*httptest.Server, *reqLog) {
@@ -345,7 +419,7 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 			case "/Login/YZM":
 				w.Header().Set("Content-Type", "image/png")
 				_, _ = w.Write(png)
-			case "/Login/AuthenticationSec":
+			case "/Login/Authentication":
 				http.SetCookie(w, &http.Cookie{Name: "EM_SESSION", Value: "s", Path: "/"})
 				writeJSON(w, `{"Status":0}`)
 			case "/Trade/Buy":
@@ -370,12 +444,12 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 		requireNoError(t, err)
 		state, err := a.Renew(context.Background(), broker.RenewRequest{MaxAttempts: 1})
 		requireNoError(t, err)
-		if state.Status != broker.SessionOnline || log.countPath("/Login/AuthenticationSec") != 1 || log.countPath("/Com/queryAssetAndPositionV1") != 1 {
+		if state.Status != broker.SessionOnline || log.countPath("/Login/Authentication") != 1 || log.countPath("/Com/queryAssetAndPositionV1") != 1 {
 			t.Fatalf("state=%+v reqs=%+v", state, log.all())
 		}
 	})
 
-	t.Run("decode-preserves-session", func(t *testing.T) {
+	t.Run("non-json-preserves-session", func(t *testing.T) {
 		srv, log := newLoginServer(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, "not-json")
 		}, "K1")
@@ -384,12 +458,10 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 		_, err := a.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{Username: "u", Password: "p"}, MaxAttempts: 1})
 		requireNoError(t, err)
 		state, err := a.Renew(context.Background(), broker.RenewRequest{MaxAttempts: 1})
-		be := err.(*broker.BrokerError)
-		if be.Kind != broker.ErrDecode || state.Status != broker.SessionOnline || a.client.ValidateKey() != "K1" {
-			t.Fatalf("be=%+v state=%+v key=%q", be, state, a.client.ValidateKey())
-		}
-		if log.countPath("/Login/AuthenticationSec") != 1 {
-			t.Fatal("Decode must not trigger relogin")
+		// Rust check_session only looks at check_resp; a 200 non-JSON body is valid.
+		requireNoError(t, err)
+		if state.Status != broker.SessionOnline || a.client.ValidateKey() != "K1" || log.countPath("/Login/Authentication") != 1 {
+			t.Fatalf("state=%+v key=%q", state, a.client.ValidateKey())
 		}
 	})
 
@@ -416,7 +488,7 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 			switch r.URL.Path {
 			case "/Login/YZM":
 				_, _ = w.Write(png)
-			case "/Login/AuthenticationSec":
+			case "/Login/Authentication":
 				loginCount.Add(1)
 				http.SetCookie(w, &http.Cookie{Name: "EM_SESSION", Value: "s", Path: "/"})
 				writeJSON(w, `{"Status":0}`)
@@ -437,21 +509,20 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 		key.Store("K2")
 		state, err := a.Renew(context.Background(), broker.RenewRequest{MaxAttempts: 2})
 		requireNoError(t, err)
-		if state.Status != broker.SessionOnline || a.client.ValidateKey() != "K2" || loginCount.Load() != 2 || log.countPath("/Login/AuthenticationSec") != 2 {
+		if state.Status != broker.SessionOnline || a.client.ValidateKey() != "K2" || loginCount.Load() != 2 || log.countPath("/Login/Authentication") != 2 {
 			t.Fatalf("state=%+v key=%q logins=%d", state, a.client.ValidateKey(), loginCount.Load())
 		}
 	})
 
 	t.Run("session-expired-relogin-failure-attempts", func(t *testing.T) {
-		pngLocal := png
 		var loginCount atomic.Int32
 		log := &reqLog{}
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			log.add(recordRequest(r))
 			switch r.URL.Path {
 			case "/Login/YZM":
-				_, _ = w.Write(pngLocal)
-			case "/Login/AuthenticationSec":
+				_, _ = w.Write(png)
+			case "/Login/Authentication":
 				n := loginCount.Add(1)
 				if n == 1 {
 					http.SetCookie(w, &http.Cookie{Name: "EM_SESSION", Value: "s", Path: "/"})
@@ -489,17 +560,17 @@ func TestRenewCheckSessionBehaviour(t *testing.T) {
 		}, "K1")
 		defer srv.Close()
 		a := NewAdapter(Config{BaseURL: srv.URL, Captcha: FixedCodeSolver{Code: "AB12"}, Sleep: noopSleep(nil)})
-		// Manually seed a valid key without storing credentials.
 		a.client.mu.Lock()
 		a.client.validateKey = "SEED"
 		a.client.mu.Unlock()
 		_, err := a.Renew(context.Background(), broker.RenewRequest{MaxAttempts: 1})
 		be := err.(*broker.BrokerError)
-		if be.Kind != broker.ErrAuthFailed || be.MaybeSent {
+		if be.Kind != broker.ErrSessionExpired || be.MaybeSent {
 			t.Fatalf("be = %+v", be)
 		}
-		if a.client.ValidateKey() != "" {
-			t.Fatal("session expired should clear key")
+		// Rust re_login checks credentials before clearing validate_key.
+		if a.client.ValidateKey() != "SEED" {
+			t.Fatal("missing credentials must not clear key")
 		}
 	})
 }
@@ -530,5 +601,3 @@ func TestContextCancellationIsTransportError(t *testing.T) {
 		t.Fatal("transport error must preserve session key")
 	}
 }
-
-var _ = strings.Contains

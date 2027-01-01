@@ -155,7 +155,7 @@ func loginSuccessMux(t *testing.T, log *reqLog, png []byte, key string) http.Han
 		case "/Login/YZM":
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(png)
-		case "/Login/AuthenticationSec":
+		case "/Login/Authentication":
 			http.SetCookie(w, &http.Cookie{Name: "EM_SESSION", Value: "sess1", Path: "/"})
 			writeJSON(w, `{"Status":0,"Message":""}`)
 		case "/Trade/Buy":

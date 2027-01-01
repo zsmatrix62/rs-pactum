@@ -88,8 +88,8 @@ func TestSnapshotErrors(t *testing.T) {
 			if !ok || be.Kind != tc.wantKind || be.MaybeSent {
 				t.Fatalf("err = %#v want %s", err, tc.wantKind)
 			}
-			if tc.wantKind == broker.ErrSessionExpired && a.client.ValidateKey() != "" {
-				t.Fatal("session expired should clear key")
+			if tc.wantKind == broker.ErrSessionExpired && a.client.ValidateKey() != "K1" {
+				t.Fatalf("session expired without credentials preserves key, got %q", a.client.ValidateKey())
 			}
 		})
 	}

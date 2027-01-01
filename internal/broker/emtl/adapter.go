@@ -13,12 +13,13 @@ import (
 
 // Config configures one EMTL account adapter instance.
 type Config struct {
-	BaseURL        string
-	HTTPClient     *http.Client
-	Timeout        time.Duration
-	Captcha        CaptchaSolver
-	CaptchaTimeout time.Duration
-	Sleep          func(context.Context, time.Duration) error
+	BaseURL            string
+	HTTPClient         *http.Client
+	Timeout            time.Duration
+	Captcha            CaptchaSolver
+	CaptchaTimeout     time.Duration
+	MaxCaptchaAttempts int
+	Sleep              func(context.Context, time.Duration) error
 }
 
 // ClientConfig is an alias used by the low-level Client constructor.
@@ -147,7 +148,7 @@ func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.Se
 		a.client.clearValidateKey()
 		return offline, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: err.Error()}
 	}
-	_, err := a.client.loginWithDurationAttempts(ctx, username, password, 1800, clampMaxAttempts(req.MaxAttempts))
+	_, err := a.client.loginWithDurationAttempts(ctx, username, password, 180, clampMaxAttempts(req.MaxAttempts))
 	if err != nil {
 		return offline, brokerError(err, false)
 	}
@@ -155,6 +156,7 @@ func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.Se
 }
 
 func (a *Adapter) Renew(ctx context.Context, req broker.RenewRequest) (broker.SessionState, error) {
+	epoch := a.client.sessionEpoch()
 	err := a.client.CheckSession(ctx)
 	if err == nil {
 		return a.SessionState(), nil
@@ -162,16 +164,7 @@ func (a *Adapter) Renew(ctx context.Context, req broker.RenewRequest) (broker.Se
 	if !isKind(err, ErrorKindSession) {
 		return a.SessionState(), brokerError(err, false)
 	}
-	username, password, ok := a.client.credentials()
-	if !ok {
-		return broker.SessionState{Status: broker.SessionOffline}, &broker.BrokerError{
-			Kind:       broker.ErrAuthFailed,
-			MaybeSent:  false,
-			RawSummary: "no credentials stored for re-login",
-		}
-	}
-	_, loginErr := a.client.loginWithDurationAttempts(ctx, username, password, 1800, clampMaxAttempts(req.MaxAttempts))
-	if loginErr != nil {
+	if _, loginErr := a.client.reLoginWithAttempts(ctx, epoch, clampMaxAttempts(req.MaxAttempts)); loginErr != nil {
 		return broker.SessionState{Status: broker.SessionOffline}, brokerError(loginErr, false)
 	}
 	return broker.SessionState{Status: broker.SessionOnline}, nil
@@ -846,6 +839,9 @@ func (a *Adapter) Submit(ctx context.Context, req broker.OrderRequest) (broker.S
 			RejectReason: outcome.Message,
 			RawSummary:   outcome.Message,
 		}, nil
+	}
+	if outcome.OrderNo == "" {
+		return broker.SubmitResult{}, brokerErrorWithMaybe(decodeError("create-order response missing Wtbh"), true)
 	}
 	return broker.SubmitResult{
 		Outcome: broker.SubmitAccepted,

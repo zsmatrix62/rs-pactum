@@ -129,7 +129,6 @@ func TestCancelOutcomeKeywords(t *testing.T) {
 	}
 	fail := []string{
 		"撤单失败",
-		"未成功",
 		"已成交无法撤销",
 		"部分成交后撤单",
 		"撤单错误",
@@ -169,7 +168,6 @@ func TestOrderOutcomeParsing(t *testing.T) {
 	for _, body := range []string{
 		`{"Status":-1,"Message":"拒绝"}`,
 		`{"retcode":-1,"error":"bad"}`,
-		`{"Status":0,"Errcode":7}`,
 		`{}`,
 	} {
 		out, err := parseOrderOutcome([]byte(body))
@@ -180,29 +178,37 @@ func TestOrderOutcomeParsing(t *testing.T) {
 			t.Fatalf("body %s should be rejected", body)
 		}
 	}
-	if _, err := parseOrderOutcome([]byte(`{"Status":-2}`)); !isKind(err, ErrorKindSession) {
-		t.Fatalf("Status -2 err=%v", err)
+	out, err = parseOrderOutcome([]byte(`{"Status":-2}`))
+	if err != nil || out.Success {
+		t.Fatalf("Status -2 direct parse should be rejected outcome: %+v %v", out, err)
+	}
+	out, err = parseOrderOutcome([]byte(`{"Status":0,"Errcode":7}`))
+	if err != nil || !out.Success {
+		t.Fatalf("Errcode is ignored by Rust outcome rules: %+v %v", out, err)
 	}
 	if _, err := parseOrderOutcome([]byte(`not json`)); !isKind(err, ErrorKindDecode) {
 		t.Fatalf("bad json err=%v", err)
 	}
 }
 
-func TestFillDateFromOrdersOnlyUniqueMatch(t *testing.T) {
-	base := &OrderOutcome{Success: true, OrderNo: "123"}
+func TestFillDateFromOrdersFirstMatch(t *testing.T) {
+	base := &OrderOutcome{Success: true, OrderNo: "123", hasOrderNo: true}
 	rows := []OrderRow{
 		{Wtrq: StringLike("20261208"), Wtbh: StringLike("123")},
 		{Wtrq: StringLike("20261207"), Wtbh: StringLike("999")},
 	}
 	if !base.FillDateFromOrders(rows) || base.OrderID != "20261208_123" {
-		t.Fatalf("unique match should fill: %+v", base)
+		t.Fatalf("first match should fill: %+v", base)
 	}
-	multi := &OrderOutcome{Success: true, OrderNo: "123"}
+	if !base.FillDateFromOrders(rows) {
+		t.Fatal("already confirmed should return true")
+	}
+	multi := &OrderOutcome{Success: true, OrderNo: "123", hasOrderNo: true}
 	rows = append(rows, OrderRow{Wtrq: StringLike("20261209"), Wtbh: StringLike("123")})
-	if multi.FillDateFromOrders(rows) || multi.DateConfirmed || multi.OrderID != "" {
-		t.Fatalf("multi match must not fill: %+v", multi)
+	if !multi.FillDateFromOrders(rows) || multi.OrderDate != "20261208" || multi.OrderID != "20261208_123" {
+		t.Fatalf("duplicate Wtbh should use first match: %+v", multi)
 	}
-	none := &OrderOutcome{Success: true, OrderNo: "123"}
+	none := &OrderOutcome{Success: true, OrderNo: "123", hasOrderNo: true}
 	if none.FillDateFromOrders([]OrderRow{{Wtrq: StringLike("20261208"), Wtbh: StringLike("999")}}) {
 		t.Fatal("no match must not fill")
 	}

@@ -92,7 +92,6 @@ func TestSubmitTopLevelRefAndLookupUnique(t *testing.T) {
 		lookup string
 	}{
 		{"zero-match", `{"Status":0,"Data":[{"Wtrq":"20261208","Wtbh":"111"}]}`},
-		{"multi-match", `{"Status":0,"Data":[{"Wtrq":"20261208","Wtbh":"264445"},{"Wtrq":"20261209","Wtbh":"264445"}]}`},
 		{"lookup-error", `not-json`},
 	} {
 		t.Run("only-wtbh-"+tc.name, func(t *testing.T) {
@@ -118,18 +117,34 @@ func TestSubmitTopLevelRefAndLookupUnique(t *testing.T) {
 }
 
 func TestSubmitExplicitRejections(t *testing.T) {
-	cases := []struct {
+	// Rust check_resp maps upstream Status:-1 to an Api error before outcome parsing.
+	for _, tc := range []struct {
 		name string
 		body string
 		want string
 	}{
 		{"status-minus1", `{"Status":-1,"Message":"委托价格超过跌停价格"}`, "委托价格超过跌停价格"},
-		{"status-minus1-error", `{"Status":-1,"error":"拒绝"}`, "拒绝"},
-		{"retcode-minus1", `{"retcode":-1,"error":"bad"}`, "bad"},
-		{"errcode", `{"Status":0,"Errcode":5,"Message":"错误码"}`, "错误码"},
-		{"missing-status", `{}`, "Order creation failed"},
+		{"status-minus1-error", `{"Status":-1,"error":"拒绝"}`, `upstream returned Status -1: {"Status":-1,"error":"拒绝"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, tc.body)
+			}, "K1")
+			_, err := a.Submit(context.Background(), broker.OrderRequest{Symbol: "600519.SH", Side: broker.SideBuy, Qty: 100, PriceCents: 372})
+			be, ok := err.(*broker.BrokerError)
+			if !ok || be.Kind != broker.ErrBrokerAPI || !be.MaybeSent || be.RawSummary != tc.want {
+				t.Fatalf("err = %#v want summary %q", err, tc.want)
+			}
+		})
 	}
-	for _, tc := range cases {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"retcode-minus1", `{"retcode":-1,"error":"bad"}`, "bad"},
+		{"missing-status", `{}`, "Order creation failed"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, tc.body)
@@ -141,6 +156,16 @@ func TestSubmitExplicitRejections(t *testing.T) {
 			}
 		})
 	}
+	t.Run("errcode-success-missing-wtbh", func(t *testing.T) {
+		a, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, `{"Status":0,"Errcode":5,"Message":"错误码"}`)
+		}, "K1")
+		_, err := a.Submit(context.Background(), broker.OrderRequest{Symbol: "600519.SH", Side: broker.SideBuy, Qty: 100, PriceCents: 372})
+		be, ok := err.(*broker.BrokerError)
+		if !ok || be.Kind != broker.ErrDecode || !be.MaybeSent {
+			t.Fatalf("err = %#v", err)
+		}
+	})
 }
 
 func TestSubmitSuccessMissingWtbhIsDecodeMaybeSent(t *testing.T) {
@@ -207,8 +232,8 @@ func TestSubmitPostSendErrorsMaybeSent(t *testing.T) {
 		if !ok || be.Kind != broker.ErrSessionExpired || be.MaybeSent {
 			t.Fatalf("err = %#v", err)
 		}
-		if a.client.ValidateKey() != "" {
-			t.Fatal("SessionExpired should clear key")
+		if a.client.ValidateKey() != "K1" {
+			t.Fatalf("SessionExpired without credentials preserves key, got %q", a.client.ValidateKey())
 		}
 	})
 }
@@ -299,7 +324,7 @@ func TestCancelReferencesAndForms(t *testing.T) {
 
 func TestCancelOutcomeRejectedAndErrors(t *testing.T) {
 	t.Run("rejected-keywords", func(t *testing.T) {
-		for _, text := range []string{"撤单失败", "未成功", "已成交无法撤销", "部分成交后撤单", ""} {
+		for _, text := range []string{"撤单失败", "已成交无法撤销", "部分成交后撤单", ""} {
 			a, _, _ := newSeededAdapter(t, func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.WriteString(w, text)
 			}, "K1")
