@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/pelletier/go-toml/v2"
+
+	"github.com/zsmatrix62/rs-pactum/internal/agecfg"
 )
 
 type Config struct {
@@ -50,12 +54,13 @@ type KeysConfig struct {
 }
 
 type HTTPConfig struct {
-	Listen         string          `toml:"listen"`
-	TLS            TLSConfig       `toml:"tls"`
-	TrustedProxies []string        `toml:"trusted_proxies"`
-	Limits         LimitsConfig    `toml:"limits"`
-	RouteTimeouts  RouteTimeouts   `toml:"route_timeouts"`
-	RateLimit      RateLimitConfig `toml:"rate_limit"`
+	Listen                  string          `toml:"listen"`
+	AllowPlaintextContainer bool            `toml:"allow_plaintext_container"`
+	TLS                     TLSConfig       `toml:"tls"`
+	TrustedProxies          []string        `toml:"trusted_proxies"`
+	Limits                  LimitsConfig    `toml:"limits"`
+	RouteTimeouts           RouteTimeouts   `toml:"route_timeouts"`
+	RateLimit               RateLimitConfig `toml:"rate_limit"`
 }
 
 type TLSConfig struct {
@@ -201,30 +206,41 @@ func Default() *Config {
 	}
 }
 
-const defaultConfigPath = "/etc/pactum/config.toml"
+const defaultConfigPath = "/etc/pactum/pactum.toml.age"
 
-// Load reads one strict TOML config document. Precedence:
-//  1. explicit path argument (--config)
-//  2. embedded config baked into the binary at build time (build tag embedconfig)
-//  3. default /etc/pactum/config.toml file
-//
-// All configuration and secrets (database DSN, keyrings, fuyao key) live in
-// this single file. No environment-variable overrides are consulted.
+// Load reads one strict TOML config document from path, or from
+// /etc/pactum/pactum.toml.age when path is empty. Age-encrypted files are
+// decrypted in memory using the default identity search path.
 func Load(path string) (*Config, error) {
-	var raw []byte
-	var err error
-	if path != "" {
-		raw, err = readConfigFile(path)
-		if err != nil {
-			return nil, err
+	return loadConfig(path, "")
+}
+
+// LoadWithAgeIdentity is like Load but explicitly selects the age identity
+// file used to decrypt an encrypted config.
+func LoadWithAgeIdentity(path, identityPath string) (*Config, error) {
+	return loadConfig(path, identityPath)
+}
+
+func loadConfig(path, identityPath string) (*Config, error) {
+	loadPath := path
+	if loadPath == "" {
+		loadPath = defaultConfigPath
+	}
+	raw, err := readConfigFile(loadPath)
+	if err != nil {
+		return nil, err
+	}
+	if agecfg.IsEncrypted(raw) {
+		identity, idErr := resolveAgeIdentity(identityPath)
+		if idErr != nil {
+			return nil, fmt.Errorf("config is age-encrypted: %w", idErr)
 		}
-	} else if len(embeddedConfig) > 0 {
-		raw = embeddedConfig
-	} else {
-		raw, err = readConfigFile(defaultConfigPath)
-		if err != nil {
-			return nil, err
+		plain, decErr := agecfg.Decrypt(raw, identity)
+		if decErr != nil {
+			return nil, fmt.Errorf("decrypt config: %w", decErr)
 		}
+		raw = plain
+		defer clear(raw)
 	}
 	cfg := Default()
 	dec := toml.NewDecoder(bytes.NewReader(raw))
@@ -238,18 +254,63 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+func resolveAgeIdentity(identityPath string) (string, error) {
+	if identityPath != "" {
+		return agecfg.ReadIdentityFile(identityPath)
+	}
+	var candidates []string
+	if dir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, "pactum_age_key"))
+	}
+	candidates = append(candidates, "/run/secrets/pactum_age_key")
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		candidates = append(candidates, filepath.Join(home, ".config", "pactum", "age", "active.key"))
+	}
+	for _, p := range candidates {
+		id, err := agecfg.ReadIdentityFile(p)
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("read age identity %s: %w", p, err)
+		}
+	}
+	return "", fmt.Errorf("age identity not found (checked %s)", strings.Join(candidates, ", "))
+}
+
 func readConfigFile(path string) ([]byte, error) {
-	st, err := os.Stat(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("config file %s must be a regular file", path)
 	}
-	if st.Mode().Perm()&^0o640 != 0 {
+	head := make([]byte, 128)
+	n, err := io.ReadFull(f, head)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, fmt.Errorf("config file %s is empty", path)
+	}
+	perm := st.Mode().Perm()
+	if agecfg.IsEncrypted(head[:n]) {
+		if perm&^0o644 != 0 {
+			return nil, fmt.Errorf("encrypted config file %s permissions must be <=0644", path)
+		}
+	} else if perm&^0o640 != 0 {
 		return nil, fmt.Errorf("config file %s permissions must be <=0640", path)
 	}
-	raw, err := os.ReadFile(path)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
@@ -292,8 +353,8 @@ func (c *Config) Validate() error {
 	if c.HTTP.Listen == "" {
 		return errors.New("http.listen required")
 	}
-	if !isLoopbackListen(c.HTTP.Listen) && !c.HTTP.TLS.Enabled {
-		return errors.New("non-loopback http.listen requires TLS")
+	if !isLoopbackListen(c.HTTP.Listen) && !c.HTTP.TLS.Enabled && !c.HTTP.AllowPlaintextContainer {
+		return errors.New("non-loopback http.listen requires TLS or http.allow_plaintext_container=true")
 	}
 	if c.HTTP.TLS.Enabled {
 		if c.HTTP.TLS.CertFile == "" || c.HTTP.TLS.KeyFile == "" {

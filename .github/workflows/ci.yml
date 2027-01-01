@@ -44,10 +44,13 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go build -trimpath -ldflags "-s -w" ./...
-      - name: embedded config build check
+      - name: age config tooling smoke
         run: |
-          scripts/build.sh configs/pactum.example.toml /tmp/pactum-embed
-          /tmp/pactum-embed config check
+          go build -o /tmp/pactum-smoke ./cmd/pactum
+          mkdir -p /tmp/pactum-age-home/.config/pactum/age
+          /tmp/pactum-smoke age keygen --key /tmp/pactum-age-home/.config/pactum/age/active.key --pub /tmp/pactum-age-home/.config/pactum/age/active.pub
+          /tmp/pactum-smoke age seal --in configs/pactum.example.toml --out /tmp/pactum-example.toml.age --recipient-file /tmp/pactum-age-home/.config/pactum/age/active.pub --key /tmp/pactum-age-home/.config/pactum/age/active.key
+          HOME=/tmp/pactum-age-home /tmp/pactum-smoke config check --config /tmp/pactum-example.toml.age
 
   unit:
     runs-on: ubuntu-latest

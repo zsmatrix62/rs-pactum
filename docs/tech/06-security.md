@@ -2,7 +2,7 @@
 
 > 状态：已确认（2026-12-31，经团队审查修订）
 >
-> 经团队讨论按最佳实践定稿的选项：主密钥/指纹密钥/Fuyao Key 与 DSN 统一内联在单一 TOML 配置并构建时内嵌二进制（配置环境变量覆盖已移除、KMS 仅预留接口）；指纹密钥只增不删；API Key 纯 SHA-256（高熵随机）；轮换前旧密钥保留至无引用；限流为进程内令牌桶+登录预算（时钟注入）；审计超限按白名单截断；429 `RATE_LIMITED`（已补入 07）。
+> 经团队讨论按最佳实践定稿的选项：主密钥/指纹密钥/Fuyao Key 与 DSN 统一放在单一 TOML 配置，运行时由 age 整文件密文外挂挂载（配置环境变量覆盖已移除，不引入云 KMS）；指纹密钥只增不删；API Key 纯 SHA-256（高熵随机）；轮换前旧密钥保留至无引用；限流为进程内令牌桶+登录预算（时钟注入）；审计超限按白名单截断；429 `RATE_LIMITED`（已补入 07）。
 
 ## 凭据加密（`internal/account` 的密文盒）
 
@@ -14,16 +14,17 @@
   - 明文为强类型 `broker.Credential` 的 canonical JSON（只填适用字段：EMTL `username/password`；妙想 `api_key`），不存其他元数据。
 - **随机源失败**：`crypto/rand` 错误必须直接失败报错，禁止回退弱随机/默认值。
 - **解密失败**：一律归类 `decrypt_failed`，不回显细节、不回退空凭据/跳过校验；不解密成功不得进入登录/交易路径。
-- **密钥来源（选择：单一 TOML 内联 + 构建内嵌）**：
-  - 真实配置 `configs/pactum.toml`（0600、gitignored）在 `[keys.encryption]` / `[keys.fingerprint]` 表中以 `key_id = "<base64(32 字节)>"` 保存多版本密钥环，`keys.fuyao_api_key` 内联 Fuyao Key；`scripts/build.sh` 以 `-tags embedconfig` 编译并将配置通过 `//go:embed` 嵌入二进制。运行时默认读取内嵌配置（`--config` 仅用于开发/测试/运维覆盖）；不再使用独立密钥文件或 `PACTUM_*` 配置环境变量覆盖。
-  - 加载强制校验：`key_id` 1..32 `[a-z0-9_-]`、无重复、每个密钥恰好 32 字节 base64、默认 key_id 必须存在；文件形式加载时须为普通文件且权限 ≤0640。内嵌配置不经过文件权限检查，因此二进制必须 `0750 root:pactum` 且限制宿主访问（`LimitCORE=0`）。
-  - 默认写入 `key_id`：`keys.encryption_default_key_id` / `keys.fingerprint_default_key_id`（TOML），轮换先加新 key 并切换默认、重新构建内嵌二进制后重启加载。
-  - 配置不热加载；KMS/信封加密预留 `KeyProvider` 接口（`Encrypt/Decrypt`），单实例**不引 KMS SDK**。
+- **密钥来源（选择：整文件 age 加密 + 容器外挂挂载）**：
+  - 真实配置 `configs/pactum.toml`（本地明文，0600、gitignored）在 `[keys.encryption]` / `[keys.fingerprint]` 中以 `key_id = "<base64(32 字节)>"` 保存多版本密钥环，`keys.fuyao_api_key`、DB DSN 同在其中；`task seal` 用操作机本机的 age X25519 公钥整文件加密为 `configs/pactum.toml.age`，镜像不再内嵌任何配置。
+  - 容器运行时只读挂载 `/etc/pactum/pactum.toml.age`，通过 Compose secret 只读挂载操作机本机私钥到 `/run/secrets/pactum_age_key`；age 私钥默认在 `~/.config/pactum/age/active.key`（0600，仓库/镜像/服务器配置中均不存在），不在 TOML 内或 `PACTUM_*` 环境变量覆盖中。
+  - 加载强制校验：`key_id` 1..32 `[a-z0-9_-]`、无重复、每个密钥恰好 32 字节 base64、默认 key_id 必须存在；明文配置权限 ≤0640，age 密文配置权限 ≤0644；解密失败/缺 identity fail-closed，错误与日志不回显明文/密钥。
+  - 默认写入 `key_id`：`keys.encryption_default_key_id` / `keys.fingerprint_default_key_id`（TOML 密文配置内），轮换先加新 key 并切换默认，经 `task decrypt` → 编辑 → `task seal` → `task up` 生效（无需重建镜像）。
+  - 配置不热加载；不引入云 KMS/凭据服务（成本与部署边界考虑），age 私钥由操作者本机持有并单独离线备份。
   - 密钥永不入库、不进 `pctm_schema_migrations`/审计/日志、不随 mysqldump 备份；`key_id` 列使用二进制排序规则（与密钥环查找精确一致）。
 - **启动/失败边界**：
   - **拒绝启动**（配置/全局错误）：主密钥环缺失/格式错/无任何密钥；指纹密钥环缺失；无法连接 MySQL 或连接参数断言失败。
-  - **账户级离线**（数据错误）：某行 `key_id` 不在密钥环、GCM 校验失败、明文缺字段 → 仅该账户 `offline` + `offline_reason=decrypt_failed`、`next_retry_at=NULL`，**不自动重试**，其他账户正常；直到凭据更新（重开重新加密为当前 `key_id`）或密钥补齐（配置内嵌无热加载，**需重新构建并重启进程**加载）。
-- **轮换（`pactum rekey`，阶段 5 实现）**：① 生成新 key 加入密钥环并设新写入默认 `key_id`（配置内嵌改动**需重新构建并重启加载**；切换默认前需排空在途写入/在账户级锁内切换）；② `pactum rekey --from old --to new` 按 `account_key` 游标分批用**密文 CAS** `ReencryptSecret ... WHERE account_key=? AND ciphertext=? AND key_id=?`（防与并发重开/并发 rekey 丢失更新；0 行跳过重读；幂等可重跑/可在线）；`key_id` 列与密文头不一致的行跳过并报告；③ 重启后再次确认旧 `key_id` 行数=0，且自**最后一份含旧密文备份**起已超过**最长备份保留期（日备/周备取最大，如 8 周）+ 恢复演练周期**，才可从配置密钥环移除；**旧密钥在无行引用且过保留窗口前必须保留**（旧备份仍需可解密）。
+  - **账户级离线**（数据错误）：某行 `key_id` 不在密钥环、GCM 校验失败、明文缺字段 → 仅该账户 `offline` + `offline_reason=decrypt_failed`、`next_retry_at=NULL`，**不自动重试**，其他账户正常；直到凭据更新（重开重新加密为当前 `key_id`）或密钥补齐（配置 age 密文更新后需经 `task seal`/`task up` 重建容器加载）。
+- **轮换（`pactum rekey`，阶段 5 实现）**：① 生成新 key 加入密钥环并设新写入默认 `key_id`（配置 age 密文改动经 `task decrypt`/`task seal`/`task up` 重建容器加载；切换默认前需排空在途写入/在账户级锁内切换；**age 密钥轮换**不影响 DB 已写入的账户密文，旧 age key 保留在 archive 以解密旧配置备份）；② `pactum rekey --from old --to new` 按 `account_key` 游标分批用**密文 CAS** `ReencryptSecret ... WHERE account_key=? AND ciphertext=? AND key_id=?`（防与并发重开/并发 rekey 丢失更新；0 行跳过重读；幂等可重跑/可在线）；`key_id` 列与密文头不一致的行跳过并报告；③ 重启后再次确认旧 `key_id` 行数=0，且自**最后一份含旧密文备份**起已超过**最长备份保留期（日备/周备取最大，如 8 周）+ 恢复演练周期**，才可从配置密钥环移除；**旧密钥在无行引用且过保留窗口前必须保留**（旧备份仍需可解密）。
 
 ## 身份指纹（`accounts.identity_fingerprint`）
 

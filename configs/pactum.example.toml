@@ -1,6 +1,6 @@
-# Pactum single-file configuration example (TOML).
-# Copy to configs/pactum.toml (gitignored) and fill real values;
-# scripts/build.sh embeds configs/pactum.toml into the pactum binary.
+# Pactum configuration example (TOML).
+# Copy to configs/pactum.toml (gitignored, 0600) and fill real values;
+# `task seal` encrypts it with age into configs/pactum.toml.age for the container.
 
 mode = "prod"
 
@@ -30,8 +30,11 @@ enc_v1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 fp_v1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 [http]
-listen = "127.0.0.1:8080"
-trusted_proxies = []
+# Inside the container listen on all interfaces; Compose publishes only 127.0.0.1:18080.
+listen = "0.0.0.0:18080"
+allow_plaintext_container = true
+# Compose network gateway from compose.yaml; use the same subnet gateway for host reverse proxy.
+trusted_proxies = ["172.30.80.1/32"]
 
 [http.tls]
 enabled = false

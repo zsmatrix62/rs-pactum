@@ -9,7 +9,7 @@
 - 协议层按 `09`：EMTL 对齐 `emtl-rs`（接口/数据结构完全一致），妙想对齐 redshift-x `miaoxiang.rs`；统一券商协议见 `02`。
 - 一个调用方可以有多个账户；账户归属调用方（API Key），其他调用方即使拿到 `account_key` 也查不到。
 - **凭据与会话**：
-  - 账号凭据（EMTL 用户名 + 密码 / 妙想 API Key）**默认加密持久化**到 MySQL：AES-256-GCM 密文带 `key_id` 与 AAD（`broker_type`+`account_key`+`key_id`），主密钥环多版本（单一 TOML 配置内联、构建内嵌二进制）并支持 `pactum rekey` CAS 轮换重加密；配置/密钥与密文分离保管、密钥不入库；不明文落盘、不写日志、错误信息不回显凭据。
+  - 账号凭据（EMTL 用户名 + 密码 / 妙想 API Key）**默认加密持久化**到 MySQL：AES-256-GCM 密文带 `key_id` 与 AAD（`broker_type`+`account_key`+`key_id`），主密钥环多版本（单一 TOML 配置，运行时 age 密文外挂挂载解密）并支持 `pactum rekey` CAS 轮换重加密；配置/密钥与密文分离保管、密钥不入库；不明文落盘、不写日志、错误信息不回显凭据。
   - **券商会话只在内存**（重启自动解密凭据重登重建）；**妙想无会话**（每个请求携带 API Key）。
 
 ## 账户标识 account_key

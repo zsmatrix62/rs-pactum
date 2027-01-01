@@ -118,7 +118,11 @@
         "TestConfigIgnoresEnvOverrides",
         "TestConfigPermissionsTrailingAndCalendarTime",
         "TestValidateMySQLDSNTLSModes",
-        "TestEmbeddedConfigPrecedence",
+        "TestAgeEncryptedConfig",
+        "TestContainerPlaintextHTTPValidation",
+        "TestRoundTripAndRewrap",
+        "TestReadIdentityFile",
+        "TestArmoredCiphertext",
         "TestOCRConfig"
       ]
     },

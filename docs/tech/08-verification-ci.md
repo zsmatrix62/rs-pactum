@@ -2,7 +2,7 @@
 
 > 状态：已确认（2026-12-31，经团队审查修订）
 >
-> 经团队讨论按最佳实践定稿的选项：golangci-lint 固定版本（少量 linter，不叠加 staticcheck CLI）；核心包覆盖率告警（≥80%，与 main 基线对比）+ 全部需求映射与 P0 硬门禁，不设全仓硬阈值；测试库用 `PACTUM_TEST_MYSQL_DSN` + CI service/本地 Compose（不引 testcontainers）；崩溃注入用仅测试可见的 engine `Hooks` + 子进程 re-exec 真实中止（覆盖提交前/后），生产恒为 nil；回放用强类型 JSON 步骤 + 不变量断言（不做 golden）；妙想 e2e 用 `integration` tag + secrets，夜间/手动跑、不进 PR，但发布要求最近一次成功或书面豁免；先产二进制+checksum，容器/签名留部署阶段定。
+> 经团队讨论按最佳实践定稿的选项：golangci-lint 固定版本（少量 linter，不叠加 staticcheck CLI）；核心包覆盖率告警（≥80%，与 main 基线对比）+ 全部需求映射与 P0 硬门禁，不设全仓硬阈值；测试库用 `PACTUM_TEST_MYSQL_DSN` + CI service/本地 Compose（不引 testcontainers）；崩溃注入用仅测试可见的 engine `Hooks` + 子进程 re-exec 真实中止（覆盖提交前/后），生产恒为 nil；回放用强类型 JSON 步骤 + 不变量断言（不做 golden）；妙想 e2e 用 `integration` tag + secrets，夜间/手动跑、不进 PR，但发布要求最近一次成功或书面豁免；容器镜像采用 Taskfile 构建（无 Registry 依赖的 scratch 镜像）；镜像签名/仓库按发布阶段再定。
 
 ## 测试分层与目录
 
@@ -110,7 +110,7 @@
 
 ## 运维/发布验证
 
-- 配置校验：启动/`pactum config check` 校验必填、密钥环文件权限/内容、非回环必须 TLS、可信代理 CIDR；非法 fail-fast；CLI 单测/集成覆盖 `config check`、`caller`、`rekey`。
+- 配置校验：启动/`pactum config check` 校验必填、age 密文配置解密与 keyring 内容/权限、非回环必须 TLS（或显式容器明文 HTTP 开关）、可信代理 CIDR；非法 fail-fast；CLI 单测/集成覆盖 age keygen/seal/rewrap/decrypt、`config check`、`caller`、`rekey`。
 - 迁移门禁：发布前 `pactum migrate --dry-run`（或先迁移后部署），`serve` 只校验版本/checksum 不自动迁移；版本/checksum 双校验；DDL 账号与运行 DML 账号分离验证。
 - 健康烟雾：部署后 `/healthz`、`/readyz`、401 鉴权、严格 JSON 400、DB 连接、无敏感响应；就绪前不切流量。
 - 备份/恢复演练：nightly 或发布前用**合成/隔离测试库**（严禁恢复生产备份到 CI）验证 `mysqldump --single-transaction` 恢复、`pctm_schema_migrations`/关键表/引用一致性；密钥与密文分开保管；保留期与演练周期写入 checklist 并留档。

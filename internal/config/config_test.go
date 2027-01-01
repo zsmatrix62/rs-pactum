@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zsmatrix62/rs-pactum/internal/agecfg"
 )
 
 func writeConfig(t *testing.T, content string) string {
@@ -92,24 +94,88 @@ func TestConfigIgnoresEnvOverrides(t *testing.T) {
 	}
 }
 
-func TestEmbeddedConfigPrecedence(t *testing.T) {
-	old := embeddedConfig
-	defer func() { embeddedConfig = old }()
-	embeddedConfig = []byte(minimalTOML() + "\n[log]\nlevel = \"debug\"\n")
-	cfg, err := Load("")
-	if err != nil {
-		t.Fatalf("load embedded config: %v", err)
-	}
-	if cfg.Log.Level != "debug" {
-		t.Fatalf("embedded config not used: %+v", cfg.Log)
-	}
-	p := writeConfig(t, minimalTOML()+"\n[log]\nlevel = \"warn\"\n")
-	cfg, err = Load(p)
+func TestAgeEncryptedConfig(t *testing.T) {
+	identity, recipient, err := agecfg.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Log.Level != "warn" {
-		t.Fatalf("explicit --config must override embedded config: %+v", cfg.Log)
+	keyPath := filepath.Join(t.TempDir(), "active.key")
+	if err := os.WriteFile(keyPath, []byte("# created: 2027-01-01T00:00:00Z\n# public key: age1example\n"+identity+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plainPath := writeConfig(t, minimalTOML()+"\n[log]\nlevel = \"debug\"\n")
+	plain, err := os.ReadFile(plainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := agecfg.Encrypt(plain, recipient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPath := filepath.Join(t.TempDir(), "pactum.toml.age")
+	if err := os.WriteFile(encPath, cipher, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadWithAgeIdentity(encPath, keyPath)
+	if err != nil {
+		t.Fatalf("load encrypted config: %v", err)
+	}
+	if cfg.Log.Level != "debug" {
+		t.Fatalf("decrypted config not used: %+v", cfg.Log)
+	}
+	// Default identity lookup via $HOME/.config/pactum/age/active.key.
+	home := t.TempDir()
+	keyDir := filepath.Join(home, ".config", "pactum", "age")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, "active.key"), []byte(identity+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	if _, err := Load(encPath); err != nil {
+		t.Fatalf("load with default identity: %v", err)
+	}
+	// Wrong/missing identity and tampered ciphertext fail closed.
+	otherID, _, err := agecfg.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey := filepath.Join(t.TempDir(), "other.key")
+	if err := os.WriteFile(otherKey, []byte(otherID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadWithAgeIdentity(encPath, otherKey); err == nil {
+		t.Fatal("wrong identity must fail")
+	}
+	if _, err := LoadWithAgeIdentity(encPath, filepath.Join(t.TempDir(), "missing.key")); err == nil {
+		t.Fatal("missing identity must fail")
+	}
+	tampered := append([]byte(nil), cipher...)
+	tampered[len(tampered)-1] ^= 0xff
+	tamperPath := filepath.Join(t.TempDir(), "tampered.age")
+	if err := os.WriteFile(tamperPath, tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadWithAgeIdentity(tamperPath, keyPath); err == nil {
+		t.Fatal("tampered ciphertext must fail")
+	}
+	if err := os.Chmod(encPath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadWithAgeIdentity(encPath, keyPath); err == nil {
+		t.Fatal("world-writable encrypted config must fail")
+	}
+}
+
+func TestContainerPlaintextHTTPValidation(t *testing.T) {
+	base := minimalTOML() + "\n[http]\nlisten = \"0.0.0.0:18080\"\n"
+	if _, err := Load(writeConfig(t, base)); err == nil {
+		t.Fatal("non-loopback plaintext without explicit container flag must fail")
+	}
+	if _, err := Load(writeConfig(t, base+"allow_plaintext_container = true\n")); err != nil {
+		t.Fatalf("container plaintext flag should allow non-loopback HTTP: %v", err)
 	}
 }
 

@@ -1,0 +1,34 @@
+name: pactum
+
+services:
+  pactum:
+    image: pactum:local
+    user: "${PACTUM_UID:-1000}:${PACTUM_GID:-1000}"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18080:18080"
+    volumes:
+      - type: bind
+        source: ${PACTUM_CONFIG_AGE_FILE:-./configs/pactum.toml.age}
+        target: /etc/pactum/pactum.toml.age
+        read_only: true
+    secrets:
+      - source: age_identity
+        target: pactum_age_key
+    stop_grace_period: 150s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.80.0/24
+          gateway: 172.30.80.1
+
+secrets:
+  age_identity:
+    file: ${PACTUM_AGE_KEY_FILE:-${HOME}/.config/pactum/age/active.key}

@@ -1,0 +1,16 @@
+.git
+.dockerignore
+Dockerfile
+compose.yaml
+Taskfile.yml
+configs
+bin
+*.key
+*.age
+*.pub
+docs
+test
+testdata
+traceability-matrix.md
+coverage*.out
+coverage-summary.txt

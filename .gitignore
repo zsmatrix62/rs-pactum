@@ -10,5 +10,6 @@
 
 # real single-file config (never commit)
 /configs/pactum.toml
-/internal/config/pactum.embedded.toml
+/configs/pactum.toml.age
 /bin/
+/.docker-build/

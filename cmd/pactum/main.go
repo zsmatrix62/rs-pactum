@@ -52,6 +52,8 @@ func main() {
 		runCaller(os.Args[2:])
 	case "rekey":
 		runRekey(os.Args[2:])
+	case "age":
+		runAge(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -59,7 +61,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: pactum <serve|migrate|config check|caller|rekey> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: pactum <serve|migrate|config check|caller|rekey|age> [flags]")
 }
 
 func setupLogger(cfg *config.Config) *slog.Logger {

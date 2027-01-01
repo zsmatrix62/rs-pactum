@@ -105,7 +105,7 @@
 
 ## 实现审查取舍（第 1-2 轮）
 
-- **单一 TOML 配置 + 构建内嵌（2027-01-01）**：所有外部配置与密钥（DB DSN、加密/指纹密钥环、fuyao key、HTTP/引擎/券商/数据源/OCR 参数）统一放在唯一 TOML 文件 `configs/pactum.toml`（gitignored；仓库仅保留 `configs/pactum.example.toml`）；移除 YAML 配置、独立密钥文件与 `PACTUM_*` 配置环境变量覆盖。发布构建 `scripts/build.sh` 以 `-tags embedconfig` 将真实 TOML 通过 `//go:embed` 内嵌进二进制，运行时无需宿主机分散配置文件；`--config` 仅作开发/测试/运维覆盖；二进制含密钥必须 `0750 root:pactum`。
+- **容器优先 + age 整文件加密 + Taskfile（2027-01-01）**：运行唯一形态为 Docker Compose 容器（bridge 网络，仅发布 `127.0.0.1:18080`；外部反代终止 HTTPS）；镜像只含静态二进制和出站 CA 证书，不内嵌配置/密钥；明文 `configs/pactum.toml` 仅本地编辑（0600、gitignored），经 `task seal` 用 age X25519 公钥整文件加密为 `configs/pactum.toml.age` 只读挂载到容器，私钥仅存操作机 `~/.config/pactum/age/active.key`（0600，仓库/镜像/服务端配置不入）并以 Compose secret 只读挂载；`task rotate` 保留旧 key/旧密文归档并轮换重加密配置后重建容器，**不重建镜像**；不采用付费云 KMS。
 
 - **共享 MySQL TLS**：按用户要求复用 `redshift-z` 的共享 MySQL 账号；该实例当前未开启服务端 TLS（连接测试返回 server does not support TLS）。实现默认对跨主机非 TLS DSN fail-closed `配置校验失败`；仅当显式设置 `db.allow_plaintext_remote: true`（共享生产库配置使用该审计开关）才允许。始终拒绝 `skip-verify`/`false`/`preferred`，保留 DSN 严格参数校验（`parseTime=true&loc=UTC&clientFoundRows=true`、禁用多语句）；待基础设施启用 TLS 后应移除开关并在 `db.dsn`/`db.migrate_dsn` 添加 `tls=true`。
 - **测试数据库隔离**：测试复用共享实例的同一库并串行（`-p 1`），每个测试动态清理 `pctm_*` 表（保留 `pctm_schema_migrations`），因为 DDL 账号权限仅限该库；CI 每次运行使用独立 MySQL service 容器。

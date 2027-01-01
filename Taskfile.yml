@@ -1,0 +1,176 @@
+version: '3'
+
+vars:
+  AGE_KEY_DIR: '{{.HOME}}/.config/pactum/age'
+  AGE_KEY: '{{.AGE_KEY_DIR}}/active.key'
+  AGE_PUB: '{{.AGE_KEY_DIR}}/active.pub'
+  CONFIG_PLAIN: configs/pactum.toml
+  CONFIG_AGE: configs/pactum.toml.age
+  IMAGE: pactum:local
+
+env:
+  PACTUM_AGE_KEY_FILE: '{{.AGE_KEY}}'
+  PACTUM_CONFIG_AGE_FILE: './{{.CONFIG_AGE}}'
+
+tasks:
+  init:
+    desc: Generate the age keypair if missing and seal the plaintext config
+    cmds:
+      - |
+        set -euo pipefail
+        mkdir -p "{{.AGE_KEY_DIR}}"
+        chmod 700 "{{.AGE_KEY_DIR}}"
+        if [ -f "{{.AGE_KEY}}" ] && [ -f "{{.AGE_PUB}}" ]; then
+          echo "age key already exists: {{.AGE_KEY}}"
+        elif [ -f "{{.AGE_KEY}}" ] || [ -f "{{.AGE_PUB}}" ]; then
+          echo "incomplete age key pair in {{.AGE_KEY_DIR}}" >&2
+          exit 1
+        else
+          go run ./cmd/pactum age keygen --key "{{.AGE_KEY}}" --pub "{{.AGE_PUB}}"
+        fi
+        if [ -f "{{.CONFIG_PLAIN}}" ]; then
+          go run ./cmd/pactum age seal --in "{{.CONFIG_PLAIN}}" --out "{{.CONFIG_AGE}}" --recipient-file "{{.AGE_PUB}}" --key "{{.AGE_KEY}}"
+          chmod 0644 "{{.CONFIG_AGE}}"
+        fi
+  seal:
+    desc: Encrypt configs/pactum.toml with the active age public key
+    cmds:
+      - |
+        set -euo pipefail
+        test -f "{{.AGE_KEY}}" || { echo "missing {{.AGE_KEY}}; run task init"; exit 1; }
+        test -f "{{.AGE_PUB}}" || { echo "missing {{.AGE_PUB}}; run task init"; exit 1; }
+        test -f "{{.CONFIG_PLAIN}}" || { echo "missing {{.CONFIG_PLAIN}}"; exit 1; }
+        go run ./cmd/pactum age seal --in "{{.CONFIG_PLAIN}}" --out "{{.CONFIG_AGE}}" --recipient-file "{{.AGE_PUB}}" --key "{{.AGE_KEY}}"
+        chmod 0644 "{{.CONFIG_AGE}}"
+  decrypt:
+    desc: Decrypt configs/pactum.toml.age to configs/pactum.toml for editing
+    cmds:
+      - |
+        set -euo pipefail
+        test -f "{{.AGE_KEY}}" || { echo "missing {{.AGE_KEY}}; run task init"; exit 1; }
+        if [ -f "{{.CONFIG_PLAIN}}" ] && [ "{{.CONFIG_PLAIN}}" -nt "{{.CONFIG_AGE}}" ]; then
+          echo "{{.CONFIG_PLAIN}} has newer unsealed changes; run task seal first" >&2
+          exit 1
+        fi
+        go run ./cmd/pactum age decrypt --in "{{.CONFIG_AGE}}" --out "{{.CONFIG_PLAIN}}" --key "{{.AGE_KEY}}"
+        chmod 0600 "{{.CONFIG_PLAIN}}"
+  build:
+    desc: Build the container image
+    cmds:
+      - |
+        set -euo pipefail
+        mkdir -p bin .docker-build/etc/ssl/certs .docker-build/usr/local/bin .docker-build/run/pactum
+        CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o bin/pactum ./cmd/pactum
+        cp bin/pactum .docker-build/usr/local/bin/pactum
+        ca=""
+        for p in /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /etc/pki/tls/certs/ca-bundle.crt; do
+          if [ -f "$p" ]; then ca="$p"; break; fi
+        done
+        test -n "$ca" || { echo "CA certificate bundle not found" >&2; exit 1; }
+        cp "$ca" .docker-build/etc/ssl/certs/ca-certificates.crt
+        touch .docker-build/run/pactum/.keep
+        chmod 1777 .docker-build/run/pactum
+        cp .dockerignore .docker-build/.dockerignore
+        docker build -t {{.IMAGE}} -f Dockerfile .docker-build
+  up:
+    desc: Recreate the container with the current image, mounted config and age key
+    cmds:
+      - |
+        set -euo pipefail
+        test -f "{{.CONFIG_AGE}}" || { echo "missing {{.CONFIG_AGE}}; run task init or task seal"; exit 1; }
+        test -f "{{.AGE_KEY}}" || { echo "missing {{.AGE_KEY}}; run task init"; exit 1; }
+        if [ -f "{{.CONFIG_PLAIN}}" ] && [ "{{.CONFIG_PLAIN}}" -nt "{{.CONFIG_AGE}}" ]; then
+          echo "{{.CONFIG_PLAIN}} has newer unsealed changes; run task deploy or task seal first" >&2
+          exit 1
+        fi
+        export PACTUM_UID="$(id -u)" PACTUM_GID="$(id -g)"
+        docker compose up -d --force-recreate --remove-orphans
+        i=0
+        while [ "$i" -lt 30 ]; do
+          if curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
+            echo "pactum ready"
+            exit 0
+          fi
+          sleep 1
+          i=$((i + 1))
+        done
+        echo "pactum did not become ready" >&2
+        docker compose ps >&2 || true
+        docker compose logs --tail=80 >&2 || true
+        exit 1
+  deploy:
+    desc: Seal config if needed, build image and start container
+    cmds:
+      - |
+        set -euo pipefail
+        if [ -f "{{.CONFIG_PLAIN}}" ]; then
+          if [ ! -f "{{.CONFIG_AGE}}" ] || [ "{{.CONFIG_PLAIN}}" -nt "{{.CONFIG_AGE}}" ]; then
+            test -f "{{.AGE_KEY}}" || { echo "missing {{.AGE_KEY}}; run task init"; exit 1; }
+            test -f "{{.AGE_PUB}}" || { echo "missing {{.AGE_PUB}}; run task init"; exit 1; }
+            go run ./cmd/pactum age seal --in "{{.CONFIG_PLAIN}}" --out "{{.CONFIG_AGE}}" --recipient-file "{{.AGE_PUB}}" --key "{{.AGE_KEY}}"
+            chmod 0644 "{{.CONFIG_AGE}}"
+          fi
+        fi
+        test -f "{{.CONFIG_AGE}}" || { echo "missing {{.CONFIG_AGE}}; run task init"; exit 1; }
+      - task: build
+      - task: up
+  rotate:
+    desc: Rotate the age identity, re-encrypt config and recreate container (no image rebuild)
+    cmds:
+      - |
+        set -euo pipefail
+        test -f "{{.AGE_KEY}}" || { echo "missing {{.AGE_KEY}}; run task init"; exit 1; }
+        test -f "{{.AGE_PUB}}" || { echo "missing {{.AGE_PUB}}; run task init"; exit 1; }
+        test -f "{{.CONFIG_AGE}}" || { echo "missing {{.CONFIG_AGE}}; run task seal"; exit 1; }
+        if [ -f "{{.CONFIG_PLAIN}}" ] && [ "{{.CONFIG_PLAIN}}" -nt "{{.CONFIG_AGE}}" ]; then
+          echo "{{.CONFIG_PLAIN}} has newer unsealed changes; run task seal first" >&2
+          exit 1
+        fi
+        mkdir -p "{{.AGE_KEY_DIR}}/archive"
+        chmod 700 "{{.AGE_KEY_DIR}}/archive"
+        ts="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+        cp -p "{{.AGE_KEY}}" "{{.AGE_KEY_DIR}}/archive/${ts}.key"
+        cp -p "{{.AGE_PUB}}" "{{.AGE_KEY_DIR}}/archive/${ts}.pub"
+        cp -p "{{.CONFIG_AGE}}" "{{.AGE_KEY_DIR}}/archive/${ts}.toml.age"
+        chmod 600 "{{.AGE_KEY_DIR}}/archive/${ts}.key"
+        tmpdir="$(mktemp -d "{{.AGE_KEY_DIR}}/.rotate.XXXXXX")"
+        new_key="$tmpdir/active.key"
+        new_pub="$tmpdir/active.pub"
+        new_age="$tmpdir/config.age"
+        done=0
+        trap 'rc=$?; if [ "$done" != 1 ]; then cp -p "{{.AGE_KEY_DIR}}/archive/${ts}.key" "{{.AGE_KEY}}" 2>/dev/null || true; cp -p "{{.AGE_KEY_DIR}}/archive/${ts}.pub" "{{.AGE_PUB}}" 2>/dev/null || true; cp -p "{{.AGE_KEY_DIR}}/archive/${ts}.toml.age" "{{.CONFIG_AGE}}" 2>/dev/null || true; fi; rm -rf "$tmpdir"; exit $rc' EXIT
+        go run ./cmd/pactum age keygen --key "$new_key" --pub "$new_pub"
+        go run ./cmd/pactum age rewrap --in "{{.CONFIG_AGE}}" --out "$new_age" --old-key "{{.AGE_KEY}}" --new-key "$new_key"
+        chmod 0644 "$new_age"
+        mv "$new_key" "{{.AGE_KEY}}"
+        mv "$new_pub" "{{.AGE_PUB}}"
+        mv "$new_age" "{{.CONFIG_AGE}}"
+        chmod 600 "{{.AGE_KEY}}"
+        chmod 644 "{{.AGE_PUB}}"
+        done=1
+        trap - EXIT
+        rm -rf "$tmpdir"
+        echo "age identity rotated; archived old key: {{.AGE_KEY_DIR}}/archive/${ts}.key"
+      - task: up
+  check:
+    desc: Run config check --online inside the container
+    cmds:
+      - |
+        set -euo pipefail
+        export PACTUM_UID="$(id -u)" PACTUM_GID="$(id -g)"
+        docker compose run --rm pactum config check --online
+  migrate:
+    desc: Run migrate inside the container (pass flags after --, e.g. task migrate -- --dry-run)
+    cmds:
+      - |
+        set -euo pipefail
+        export PACTUM_UID="$(id -u)" PACTUM_GID="$(id -g)"
+        docker compose run --rm pactum migrate {{.CLI_ARGS}}
+  status:
+    desc: Show container status
+    cmds:
+      - docker compose ps
+  logs:
+    desc: Show recent container logs
+    cmds:
+      - docker compose logs --tail=200
