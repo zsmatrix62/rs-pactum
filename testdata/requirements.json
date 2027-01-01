@@ -128,7 +128,17 @@
       "tests": [
         "TestQuoteFakeConnection",
         "TestCompressedResponseAndDecompressError",
-        "TestAddressConfigAndFailover"
+        "TestAddressConfigAndFailover",
+        "TestDefaultServerPool",
+        "TestRoundRobinAcrossHealthyEndpoints",
+        "TestRoundRobinSkipsFailedEndpointAndRetriesAfterCooldown",
+        "TestEndpointStoreSeedsLoadsAndMarksAvailability",
+        "TestEndpointStoreFailureMarksAndSkipsEndpoint",
+        "TestEndpointStoreDisabledAndRefresh",
+        "TestEndpointStoreFallbackAndEmptyError",
+        "TestResolveConfiguredAddressesMultiple",
+        "TestTDXServersPersistence",
+        "TestTDXAddressesConfig"
       ]
     },
     {

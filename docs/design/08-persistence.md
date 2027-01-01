@@ -6,12 +6,12 @@
 
 - 外部 **MySQL**；单实例；数据库只负责持久化，同账户串行靠进程内锁/单飞。
 - **计数不存冗余**：`max_count` / `daily_max_count` / `max_days` 的消耗全部从 `pctm_orders` 推导——一笔委托记录创建（含 `pending_submit`）即代表消耗一次（发送前被终止/到期撤销也不退）；提交前校验失败不创建订单、不消耗。在契约行锁事务内用**当前读**统计 `pctm_orders`：总次数、当日次数（`trade_date`）、不同执行日数（避免 MySQL 默认 RR 快照读漏算并发订单）；**所有状态、去重、额度、条件判断在同一行锁事务内用当前读/锁定读（或事务隔离级别用 READ COMMITTED）**。
-- **全部永久保留**：`pctm_callers` / `pctm_accounts` / `pctm_account_secrets` / `pctm_trading_calendar` / `pctm_contracts` / `pctm_contract_directions` / `pctm_orders` / `pctm_fills` / `pctm_signals` / `pctm_events` / `pctm_audit_logs` 不清理；已处理 `signal_id` 去重永久有效；审计永久保留。
+- **全部永久保留**：`pctm_callers` / `pctm_accounts` / `pctm_account_secrets` / `pctm_trading_calendar` / `pctm_tdx_servers` / `pctm_contracts` / `pctm_contract_directions` / `pctm_orders` / `pctm_fills` / `pctm_signals` / `pctm_events` / `pctm_audit_logs` 不清理；已处理 `signal_id` 去重永久有效；审计永久保留。
 - 状态变化与对应的事件、审计在**同一事务**写入；状态落盘后再对外返回/提交券商（提交券商在事务外，见 `05`）。
 - **锁顺序**：写事件的事务统一按 `pctm_callers`（事件序号行）→ `pctm_contracts` → `pctm_orders` / `pctm_signals` 顺序加锁，避免死锁。
 - **标识列排序规则**：`caller_id` / `signal_id` / `client_contract_id` / `broker_order_id` 等标识列与唯一键使用**二进制排序规则**（如实现用 `utf8mb4_0900_bin`，要求 MySQL ≥8.0.17），保证大小写敏感（见 `03`）。
-- 妙想的资产/持仓/委托查询 Go 版无查询缓存、始终直查最新，并与提交/撤单在同一账户串行锁内。
-- 不落盘：券商会话、账户在线/离线运行态、行情缓存、进程内锁。凭据只以密文存储（见 `06`）。
+- 妙想的资产/持仓/委托查询沿用 Rust 适配器的 2s 成功回复缓存，按 API Key 隔离，提交前后与撤单前失效；查询/提交/撤单在同一账户串行锁内。
+- 不落盘：券商会话、账户在线/离线运行态、行情报价缓存、进程内锁；TDX 仅持久化节点池与可用性标记（`pctm_tdx_servers`），不缓存行情报价。凭据只以密文存储（见 `06`）。
 
 ## 表结构
 
@@ -34,6 +34,24 @@
 |---|---|---|
 | `pctm_trading_calendar` | `trade_date` PK（DATE） | 仅存交易日；存在即交易日（数据来自 `fuyao`，见 `05`/`09`） |
 | `pctm_trading_calendar_meta` | `id` PK、`range_start`、`range_end`、`refreshed_at` | 当前已覆盖的日期范围与最近刷新时间（启动/重启读回，用于 fail-closed 判断与跨日结算） |
+
+### `pctm_tdx_servers`（TDX 行情节点池与可用性）
+
+| 字段 | 说明 |
+|---|---|
+| `address` PK | 规范化 `host:port`（默认 7709）；唯一标识候选节点 |
+| `name` | 节点显示名（默认节点池取 `tdxfeed` 名称；手工添加可为空） |
+| `enabled` | 运维开关；`FALSE` 时永不参与轮询 |
+| `status` | 运行时可用性标记：`unknown` / `available` / `unavailable` |
+| `consecutive_failures` / `cooldown_until` | 连续失败计数与冷却截止时间；失败后 30s 内优先跳过该节点（全部冷却时兜底重试） |
+| `last_checked_at` / `last_success_at` / `last_failure_at` | 最近探测/成功/失败时间（UTC） |
+| `last_latency_ms` / `last_error` | 最近成功延迟（ms）与脱敏失败摘要（≤240 字符） |
+| `priority` | 初始轮询顺序（默认池主池在前、备池在后）；新增节点默认 0 |
+| `created_at` / `updated_at` | 创建/更新时间（UTC） |
+
+- 表为空时首次启动/首次 TDX 调用按配置 `addresses`（或兼容 `base_url`，均未配置则使用内置 `redshift-x/tdxfeed` 40 个默认候选）插入种子；表非空后以数据库为维护源（服务不会覆盖运维修改或已删除节点）。
+- 适配器按行优先顺序做 **IP 轮询**：每个请求从游标选择下一个可用节点（跳过 `enabled=FALSE` 与冷却中的 `unavailable` 节点），成功后标记 `available` 并清空失败；失败后标记 `unavailable`、递增失败计数、写入冷却与错误摘要并尝试下一个候选。
+- 客户端每 30s（可注入 `Clock`）从表重载 `enabled/priority/status`；数据库不可用时回退到静态配置/默认候选继续行情请求，并尽力记录可用性。
 
 ### `pctm_accounts`（账户映射，非敏感）
 

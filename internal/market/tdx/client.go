@@ -42,6 +42,8 @@ const (
 
 // Config configures a TDX client. Addresses take precedence over BaseURL and Host/Port.
 // BaseURL accepts "host:port", "host" (default port 7709), or "tcp://host:port".
+// When Store is set, candidates are loaded from the database and availability
+// marks are persisted there; Seeds (or config addresses) initialize an empty table.
 type Config struct {
 	Addresses []string
 	BaseURL   string
@@ -51,6 +53,8 @@ type Config struct {
 	Clock     Clock
 	Dialer    Dialer
 	Handshake HandshakeMode
+	Store     EndpointStore
+	Seeds     []EndpointSeed
 }
 
 type systemClock struct{}
@@ -59,16 +63,21 @@ func (systemClock) Now() time.Time { return time.Now() }
 
 // Client is a TDX quote/security-info client implementing market.QuoteSource.
 type Client struct {
-	addresses []string
 	addrErr   error
 	timeout   time.Duration
 	clock     Clock
 	dialer    Dialer
 	handshake [][]byte
+	store     EndpointStore
+	seeds     []EndpointSeed
 
-	mu       sync.Mutex
-	conn     net.Conn
-	nextAddr int
+	mu           sync.Mutex
+	endpoints    []Endpoint
+	loaded       bool
+	lastLoad     time.Time
+	seeded       bool
+	conns        map[string]net.Conn
+	nextEndpoint int
 }
 
 // New constructs a TDX client. Invalid configuration is reported on first use.
@@ -78,6 +87,8 @@ func New(cfg Config) *Client {
 		dialer:    cfg.Dialer,
 		timeout:   cfg.Timeout,
 		handshake: handshakeCommands(cfg.Handshake),
+		store:     cfg.Store,
+		conns:     make(map[string]net.Conn),
 	}
 	if c.clock == nil {
 		c.clock = systemClock{}
@@ -88,22 +99,67 @@ func New(cfg Config) *Client {
 	if c.timeout <= 0 {
 		c.timeout = defaultTimeout
 	}
-	addrs, err := resolveAddresses(cfg)
+	seeds, err := resolveClientSeeds(cfg)
 	if err != nil {
 		c.addrErr = err
 	} else {
-		c.addresses = addrs
+		c.seeds = seeds
+	}
+	if c.store == nil {
+		if c.addrErr == nil {
+			c.endpoints = endpointsFromSeeds(c.seeds)
+			c.loaded = true
+			c.lastLoad = c.clock.Now()
+		}
 	}
 	return c
 }
 
-func resolveAddresses(cfg Config) ([]string, error) {
+func resolveClientSeeds(cfg Config) ([]EndpointSeed, error) {
+	if len(cfg.Seeds) > 0 {
+		return normalizeSeedList(cfg.Seeds)
+	}
+	addrs, hasAny, err := resolveConfiguredAddresses(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if !hasAny {
+		if cfg.Store != nil {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: no address configured (set addresses, base_url, or host)", ErrConfig)
+	}
+	seeds := make([]EndpointSeed, len(addrs))
+	for i, addr := range addrs {
+		seeds[i] = EndpointSeed{Address: addr, Priority: i}
+	}
+	return seeds, nil
+}
+
+func normalizeSeedList(in []EndpointSeed) ([]EndpointSeed, error) {
+	out := make([]EndpointSeed, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for i, seed := range in {
+		addr, err := normalizeAddress(seed.Address, defaultPort)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		out = append(out, EndpointSeed{Name: seed.Name, Address: addr, Priority: i})
+	}
+	return out, nil
+}
+
+func resolveConfiguredAddresses(cfg Config) ([]string, bool, error) {
 	port := cfg.Port
 	if port <= 0 {
 		port = defaultPort
 	}
 	if port > 65535 {
-		return nil, fmt.Errorf("%w: invalid port %d", ErrConfig, port)
+		return nil, false, fmt.Errorf("%w: invalid port %d", ErrConfig, port)
 	}
 	var raw []string
 	switch {
@@ -119,17 +175,33 @@ func resolveAddresses(cfg Config) ([]string, error) {
 		}
 	}
 	if len(raw) == 0 {
-		return nil, fmt.Errorf("%w: no address configured (set addresses, base_url, or host)", ErrConfig)
+		return nil, false, nil
 	}
 	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
 	for _, item := range raw {
 		addr, err := normalizeAddress(item, port)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
 		out = append(out, addr)
 	}
-	return out, nil
+	return out, true, nil
+}
+
+func resolveAddresses(cfg Config) ([]string, error) {
+	addrs, hasAny, err := resolveConfiguredAddresses(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if !hasAny {
+		return nil, fmt.Errorf("%w: no address configured (set addresses, base_url, or host)", ErrConfig)
+	}
+	return addrs, nil
 }
 
 func normalizeAddress(raw string, defaultPort int) (string, error) {
@@ -184,7 +256,7 @@ func (c *Client) ready() error {
 	if c.addrErr != nil {
 		return c.addrErr
 	}
-	if len(c.addresses) == 0 {
+	if c.store == nil && len(c.endpoints) == 0 && len(c.seeds) == 0 {
 		return fmt.Errorf("%w: no address configured", ErrConfig)
 	}
 	return nil
@@ -418,45 +490,66 @@ func (c *Client) exchange(ctx context.Context, packet []byte, allowEmpty bool) (
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if err := c.reloadEndpointsLocked(ctx, false); err != nil {
+		return nil, err
+	}
+	if c.conns == nil {
+		c.conns = make(map[string]net.Conn)
+	}
+	order := c.candidateIndicesLocked(c.clock.Now())
+	if len(order) == 0 {
+		return nil, fmt.Errorf("%w: no tdx server available", ErrDial)
+	}
 	var lastErr error
-	if c.conn != nil {
-		body, err := c.roundTrip(ctx, c.conn, packet, allowEmpty)
-		if err == nil {
-			return body, nil
-		}
-		c.closeConn()
-		if isFramingError(err) {
-			return nil, err
-		}
+	for _, idx := range order {
 		if ctx.Err() != nil {
 			return nil, ctxError(ctx.Err())
 		}
-		lastErr = err
-	}
-	for i := 0; i < len(c.addresses); i++ {
-		addr := c.addresses[c.nextAddr]
-		c.nextAddr = (c.nextAddr + 1) % len(c.addresses)
+		if idx < 0 || idx >= len(c.endpoints) {
+			continue
+		}
+		addr := c.endpoints[idx].Address
+		if n := len(c.endpoints); n > 0 {
+			c.nextEndpoint = (idx + 1) % n
+		}
+		attemptStart := time.Now()
+		if conn := c.conns[addr]; conn != nil {
+			body, err := c.roundTrip(ctx, conn, packet, allowEmpty)
+			if err == nil {
+				c.markSuccessLocked(ctx, idx, elapsedMS(attemptStart), c.clock.Now())
+				return body, nil
+			}
+			c.closeConnLocked(addr)
+			if ctx.Err() != nil {
+				return nil, ctxError(ctx.Err())
+			}
+			lastErr = err
+			if isFramingError(err) || errors.Is(err, ErrTimeout) {
+				c.markFailureLocked(ctx, idx, err, c.clock.Now())
+				continue
+			}
+		}
 		conn, err := c.dial(ctx, addr)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
 				return nil, ctxError(ctx.Err())
 			}
+			c.markFailureLocked(ctx, idx, err, c.clock.Now())
 			continue
 		}
-		c.conn = conn
 		body, err := c.roundTrip(ctx, conn, packet, allowEmpty)
 		if err == nil {
+			c.conns[addr] = conn
+			c.markSuccessLocked(ctx, idx, elapsedMS(attemptStart), c.clock.Now())
 			return body, nil
 		}
-		c.closeConn()
-		if isFramingError(err) {
-			return nil, err
-		}
+		_ = conn.Close()
+		lastErr = err
 		if ctx.Err() != nil {
 			return nil, ctxError(ctx.Err())
 		}
-		lastErr = err
+		c.markFailureLocked(ctx, idx, err, c.clock.Now())
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("%w: no tdx server available", ErrDial)
@@ -464,23 +557,25 @@ func (c *Client) exchange(ctx context.Context, packet []byte, allowEmpty bool) (
 	return nil, lastErr
 }
 
-func (c *Client) closeConn() {
-	if c.conn != nil {
-		_ = c.conn.Close()
-		c.conn = nil
+func (c *Client) closeConnLocked(addr string) {
+	if conn, ok := c.conns[addr]; ok {
+		_ = conn.Close()
+		delete(c.conns, addr)
 	}
 }
 
-// Close closes the active server connection, if any.
+// Close closes all active server connections.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.conn == nil {
-		return nil
+	var firstErr error
+	for addr, conn := range c.conns {
+		if err := conn.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		delete(c.conns, addr)
 	}
-	err := c.conn.Close()
-	c.conn = nil
-	return err
+	return firstErr
 }
 
 func (c *Client) dial(ctx context.Context, addr string) (net.Conn, error) {

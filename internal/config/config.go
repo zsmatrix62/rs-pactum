@@ -128,8 +128,9 @@ type DataSourcesConfig struct {
 }
 
 type TDXConfig struct {
-	BaseURL string   `toml:"base_url"`
-	Timeout Duration `toml:"timeout"`
+	Addresses []string `toml:"addresses"`
+	BaseURL   string   `toml:"base_url"`
+	Timeout   Duration `toml:"timeout"`
 }
 
 type FuyaoConfig struct {

@@ -1,0 +1,20 @@
+CREATE TABLE IF NOT EXISTS pctm_tdx_servers (
+  address VARCHAR(128) NOT NULL,
+  name VARCHAR(64) NOT NULL DEFAULT '',
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  status VARCHAR(16) NOT NULL DEFAULT 'unknown',
+  consecutive_failures INT UNSIGNED NOT NULL DEFAULT 0,
+  cooldown_until DATETIME(3) NULL,
+  last_checked_at DATETIME(3) NULL,
+  last_success_at DATETIME(3) NULL,
+  last_failure_at DATETIME(3) NULL,
+  last_latency_ms INT UNSIGNED NULL,
+  last_error VARCHAR(255) NOT NULL DEFAULT '',
+  priority INT UNSIGNED NOT NULL DEFAULT 0,
+  created_at DATETIME(3) NOT NULL,
+  updated_at DATETIME(3) NOT NULL,
+  PRIMARY KEY (address),
+  KEY idx_tdx_servers_rotation (enabled, priority, address),
+  KEY idx_tdx_servers_status (status, cooldown_until),
+  CONSTRAINT ck_tdx_servers_status CHECK (status IN ('unknown','available','unavailable'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

@@ -91,7 +91,8 @@ base_url = "https://mkapi2.dfcfs.com/finskillshub"
 timeout = "15s"
 
 [data_sources.tdx]
-base_url = "tcp://finance-host:7709"
+# 多个候选按顺序做 IP 轮询；addresses 与 base_url 都留空时使用内置默认节点池。
+addresses = ["tcp://finance-host:7709"]
 timeout = "5s"
 
 [data_sources.fuyao]

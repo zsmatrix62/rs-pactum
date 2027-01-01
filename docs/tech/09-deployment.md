@@ -84,7 +84,7 @@ WantedBy=multi-user.target
 | `http.rate_limit` | 调用方 60 req/min burst 20；events 桶 600 req/min；IP/登录桶可配；内存表容量默认 10k + TTL（06） |
 | `engine.submit_timeout` / `engine.*` | 提交 20s（`WithoutCancel`）；扫描 5s、unknown 只读核对 15s、盯单 1s、calendar 08:30/5m 退避、登录预算 N=5/M=20/冷却 1m–15m（硬锁持久化）、`pending_submit` 回收 60s、`Renew` 7200s |
 | `brokers` | `emtl.base_url`（默认 `https://jywg.18.cn`，超时默认 30s）/ `miaoxiang.base_url`（默认 `https://mkapi2.dfcfs.com/finskillshub`，超时默认 15s）；不配置任何券商凭据 |
-| `data_sources` | `tdx` / `fuyao` 地址/超时；fuyao API Key 来自 `keys.fuyao_api_key`（不进日志）；密钥缺失为配置错误启动拒绝；网络/401/5xx 为运行时日历 fail-closed |
+| `data_sources` | `tdx.addresses` 多候选（按顺序 IP 轮询；缺省时回退兼容 `tdx.base_url` 单地址，两者都不配则使用内置 40 个 `tdxfeed` 默认节点），`timeout` 默认 5s；`pctm_tdx_servers` 表持久化候选与可用性（见下）。`fuyao` 地址/超时；fuyao API Key 来自 `keys.fuyao_api_key`（不进日志）；密钥缺失为配置错误启动拒绝；网络/401/5xx 为运行时日历 fail-closed |
 | `ocr` | `mode: off|internal`（默认 off；internal 为进程内 Go OCR，模型内嵌无外部依赖）、`timeout` 默认 3s（1–5s）；旧 `socket/url/token_file/max_inflight` 字段已移除（严格 TOML）；详见 `10-ocr.md`；未配置/不可用允许启动（EMTL `config_error` 或 `solver_unavailable`，不耗预算；妙想不受影响） |
 | `audit` / `log` | 审计 16KB 上限；日志级别 info、JSON 到 stderr、时间 UTC |
 
@@ -117,6 +117,7 @@ WantedBy=multi-user.target
 - **迁移只向前、无 down**：发布前先备份 → `pactum migrate --dry-run`（校验版本/全部 checksum/待执行计划/权限）→ 正式 `pactum migrate`（迁移锁串行，按编号执行，失败即停）。`0001` 为 `IF NOT EXISTS` 多表例外，后续每文件一个 DDL。
 - **半迁移人工修复**：`pctm_schema_migrations` 记录与 DDL 非原子（DDL 隐式提交）。失败后：① 停应用/迁移，先备份当前库；② 对照 `--dry-run` 的版本/checksum 与 `SHOW CREATE TABLE/SHOW INDEX` 判断失败文件 DDL 是否已生效；③ 未生效 → 恢复备份或人工补执行（仅评价幂等 DDL）；已生效未记录 → 核对表结构与 checksum 一致后在 `pctm_schema_migrations` 补记该版本（checksum 用 dry-run 值）；④ 无法判定 → 恢复备份；**禁止盲目重跑非幂等 DDL**；修复过程记录变更单。
 - `serve` 绝不自动迁移；旧二进制不得连新 schema；版本落后/超前/已应用 checksum 不符均拒绝启动（退出 78）。
+- **TDX 节点池 `pctm_tdx_servers`**（迁移 `0002`）：`address` 主键、`name`、`enabled`、`status`（`unknown`/`available`/`unavailable`）、`consecutive_failures`、`cooldown_until`、`last_checked_at/last_success_at/last_failure_at`、`last_latency_ms`、`last_error`、`priority`。表为空时启动按配置/默认池写入种子；之后以表为维护源：运维可直接 `enabled=0` 摘除节点、调整 `priority` 或新增节点，服务每 30s 重载并只对 `enabled=1` 节点做轮询。服务按请求记录成功/失败（失败后 30s 冷却优先跳过，全部冷却时兜底重试）；数据库暂不可用时回退静态候选，不阻塞行情请求。
 
 ## 密钥与凭据运维
 

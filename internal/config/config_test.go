@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -109,6 +110,21 @@ func TestEmbeddedConfigPrecedence(t *testing.T) {
 	}
 	if cfg.Log.Level != "warn" {
 		t.Fatalf("explicit --config must override embedded config: %+v", cfg.Log)
+	}
+}
+
+func TestTDXAddressesConfig(t *testing.T) {
+	content := strings.Replace(minimalTOML(), "[data_sources.tdx]\nbase_url = \"tcp://127.0.0.1:7709\"", "[data_sources.tdx]\naddresses = [\"tcp://127.0.0.1:7709\", \"tcp://127.0.0.2:7709\"]", 1)
+	p := writeConfig(t, content)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("load addresses: %v", err)
+	}
+	if len(cfg.DataSources.TDX.Addresses) != 2 || cfg.DataSources.TDX.Addresses[0] != "tcp://127.0.0.1:7709" || cfg.DataSources.TDX.Addresses[1] != "tcp://127.0.0.2:7709" {
+		t.Fatalf("tdx addresses = %+v", cfg.DataSources.TDX.Addresses)
+	}
+	if cfg.DataSources.TDX.Timeout.D().Seconds() != 5 {
+		t.Fatalf("tdx timeout = %v", cfg.DataSources.TDX.Timeout.D())
 	}
 }
 

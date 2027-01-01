@@ -385,7 +385,23 @@ func runServe(args []string) {
 	}
 
 	clk := clock.System()
-	tdxClient := tdx.New(tdx.Config{BaseURL: cfg.DataSources.TDX.BaseURL, Timeout: cfg.DataSources.TDX.Timeout.D(), Clock: clk})
+	tdxCfg := tdx.Config{
+		BaseURL: cfg.DataSources.TDX.BaseURL,
+		Timeout: cfg.DataSources.TDX.Timeout.D(),
+		Clock:   clk,
+		Store:   st,
+	}
+	if len(cfg.DataSources.TDX.Addresses) > 0 {
+		tdxCfg.Addresses = cfg.DataSources.TDX.Addresses
+	} else if strings.TrimSpace(cfg.DataSources.TDX.BaseURL) == "" {
+		tdxCfg.Seeds = tdx.DefaultServerSeeds()
+	}
+	tdxClient := tdx.New(tdxCfg)
+	initCtx, cancelInit := context.WithTimeout(ctx, 5*time.Second)
+	if err := tdxClient.Init(initCtx); err != nil {
+		logger.Warn("tdx endpoint init failed", "error", err)
+	}
+	cancelInit()
 	fuyaoClient := market.NewFuyao(market.FuyaoConfig{BaseURL: cfg.DataSources.Fuyao.BaseURL, APIKey: fuyaoKey, Timeout: cfg.DataSources.Fuyao.Timeout.D()})
 	factory, err := buildBrokerFactory(cfg, clk)
 	if err != nil {

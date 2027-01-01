@@ -5,6 +5,7 @@
 ## 行情与交易日历
 
 - **行情：`tdx`（通达信）**。报价须属于当前交易日；执行前的字段要求与保护规则见 `05`。
+  - 节点池：默认使用与 `redshift-x/tdxfeed` 对齐的 40 个候选节点（也可由 `data_sources.tdx.addresses` 指定），每个行情请求按 IP 轮询；候选与可用性持久化到 `pctm_tdx_servers`（`enabled`/`status`/冷却/延迟/错误摘要），失败节点冷却 30s 内跳过并自动尝试下一候选（见 `08`/`09`）。
   - 已核实：现有 `tdxfeed` 协议层（`SecurityQuote` / `parse_quote`）**不提供涨跌停价与停牌标记**；`reversed_bytes*` / `active*` 语义未定义，不依赖。
   - 因此涨跌停本地按 `SecurityInfo.pre_close` + 板块/ST 规则计算，停牌按行情状态判定；缺所需字段/无有效行情一律拒绝信号（见 `05`）。
 - **交易日历：`fuyao`** —— `GET /api/a-share/calendar/trading-days`（请求头 `X-api-key`，参数 `start_date`、`end_date`，格式 `YYYYMMDD`；响应 `data.item[].date`，仅包含请求范围内的交易日）。拉取后持久化到 MySQL；启动 + 每日开盘前刷新；拉取范围至少覆盖当年与次年；缺失/刷新失败时拒绝创建契约与信号（见 `05`）。
