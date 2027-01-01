@@ -56,35 +56,109 @@ func TestSnapshotPositions(t *testing.T) {
 		}
 	})
 
-	cases := []struct {
-		name string
-		data string
-	}{
-		{"negative balance", `{"availBalance":"-1.00","posList":[]}`},
-		{"sub cent balance", `{"availBalance":"1.234","posList":[]}`},
-		{"missing balance", `{"posList":[]}`},
-		{"null balance", `{"availBalance":null,"posList":[]}`},
-		{"missing posList", `{"availBalance":"1"}`},
-		{"null posList", `{"availBalance":"1","posList":null}`},
-		{"missing count", `{"availBalance":"1","posList":[{"secCode":"600000","availCount":1}]}`},
-		{"missing availCount", `{"availBalance":"1","posList":[{"secCode":"600000","count":1}]}`},
-		{"missing secCode", `{"availBalance":"1","posList":[{"count":1,"availCount":1}]}`},
-		{"invalid secCode length", `{"availBalance":"1","posList":[{"secCode":"60000","count":1,"availCount":1}]}`},
-		{"BJ secCode", `{"availBalance":"1","posList":[{"secCode":"830799","count":1,"availCount":1}]}`},
-		{"duplicate secCode", `{"availBalance":"1","posList":[{"secCode":"600000","count":1,"availCount":1},{"secCode":"600000","count":2,"availCount":1}]}`},
-		{"negative count", `{"availBalance":"1","posList":[{"secCode":"600000","count":-1,"availCount":0}]}`},
-		{"negative availCount", `{"availBalance":"1","posList":[{"secCode":"600000","count":1,"availCount":-1}]}`},
-		{"invalid balance type", `{"availBalance":true,"posList":[]}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t, func(req *http.Request, body string) (*http.Response, error) {
-				return jsonResponse(positionsEnvelope(tc.data)), nil
-			})
-			_, err := h.adapter.Snapshot(context.Background())
-			requireBrokerErr(t, err, broker.ErrDecode)
+	t.Run("negative balance still fails", func(t *testing.T) {
+		h := newHarness(t, func(req *http.Request, body string) (*http.Response, error) {
+			return jsonResponse(positionsEnvelope(`{"availBalance":"-1.00","posList":[]}`)), nil
 		})
-	}
+		_, err := h.adapter.Snapshot(context.Background())
+		requireBrokerErr(t, err, broker.ErrDecode)
+	})
+
+	t.Run("lenient Rust-compatible parsing", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			data  string
+			check func(t *testing.T, snap broker.AccountSnapshot)
+		}{
+			{"sub cent balance rounds", `{"availBalance":"1.234","posList":[]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if snap.CashCents != 123 {
+					t.Fatalf("cash=%d", snap.CashCents)
+				}
+			}},
+			{"missing balance", `{"posList":[]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if snap.CashCents != 0 {
+					t.Fatalf("cash=%d", snap.CashCents)
+				}
+			}},
+			{"null balance", `{"availBalance":null,"posList":[]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if snap.CashCents != 0 {
+					t.Fatalf("cash=%d", snap.CashCents)
+				}
+			}},
+			{"invalid balance type", `{"availBalance":true,"posList":[]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if snap.CashCents != 0 {
+					t.Fatalf("cash=%d", snap.CashCents)
+				}
+			}},
+			{"missing posList", `{"availBalance":"1"}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if snap.CashCents != 100 || len(snap.Positions) != 0 {
+					t.Fatalf("snap=%+v", snap)
+				}
+			}},
+			{"null posList", `{"availBalance":"1","posList":null}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if snap.CashCents != 100 || len(snap.Positions) != 0 {
+					t.Fatalf("snap=%+v", snap)
+				}
+			}},
+			{"missing count defaults zero", `{"availBalance":"1","posList":[{"secCode":"600000","availCount":1}]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if len(snap.Positions) != 1 || snap.Positions[0].TotalQty != 0 || snap.Positions[0].SellableQty != 0 {
+					t.Fatalf("positions=%+v", snap.Positions)
+				}
+			}},
+			{"missing availCount defaults zero", `{"availBalance":"1","posList":[{"secCode":"600000","count":1}]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if len(snap.Positions) != 1 || snap.Positions[0].TotalQty != 1 || snap.Positions[0].SellableQty != 0 {
+					t.Fatalf("positions=%+v", snap.Positions)
+				}
+			}},
+			{"missing secCode skipped", `{"availBalance":"1","posList":[{"count":1,"availCount":1}]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if len(snap.Positions) != 0 {
+					t.Fatalf("positions=%+v", snap.Positions)
+				}
+			}},
+			{"invalid secCode skipped", `{"availBalance":"1","posList":[{"secCode":"60000","count":1,"availCount":1}]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if len(snap.Positions) != 0 {
+					t.Fatalf("positions=%+v", snap.Positions)
+				}
+			}},
+			{"unsupported BJ secCode skipped", `{"availBalance":"1","posList":[{"secCode":"830799","count":1,"availCount":1}]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if len(snap.Positions) != 0 {
+					t.Fatalf("positions=%+v", snap.Positions)
+				}
+			}},
+			{"duplicate secCode retained", `{"availBalance":"1","posList":[{"secCode":"600000","count":1,"availCount":1},{"secCode":"600000","count":2,"availCount":1}]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if len(snap.Positions) != 2 || snap.Positions[0].TotalQty != 1 || snap.Positions[1].TotalQty != 2 {
+					t.Fatalf("positions=%+v", snap.Positions)
+				}
+			}},
+			{"negative count clamps zero", `{"availBalance":"1","posList":[{"secCode":"600000","count":-1,"availCount":0}]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if len(snap.Positions) != 1 || snap.Positions[0].TotalQty != 0 || snap.Positions[0].SellableQty != 0 {
+					t.Fatalf("positions=%+v", snap.Positions)
+				}
+			}},
+			{"negative availCount clamps zero", `{"availBalance":"1","posList":[{"secCode":"600000","count":1,"availCount":-1}]}`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if len(snap.Positions) != 1 || snap.Positions[0].TotalQty != 1 || snap.Positions[0].SellableQty != 0 {
+					t.Fatalf("positions=%+v", snap.Positions)
+				}
+			}},
+			{"empty top level data", `null`, func(t *testing.T, snap broker.AccountSnapshot) {
+				if snap.CashCents != 0 || len(snap.Positions) != 0 {
+					t.Fatalf("snap=%+v", snap)
+				}
+			}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHarness(t, func(req *http.Request, body string) (*http.Response, error) {
+					return jsonResponse(positionsEnvelope(tc.data)), nil
+				})
+				snap, err := h.adapter.Snapshot(context.Background())
+				if err != nil {
+					t.Fatalf("snapshot: %v", err)
+				}
+				tc.check(t, snap)
+			})
+		}
+	})
 }
 
 func TestOrderStatusMappingAndRows(t *testing.T) {
@@ -96,26 +170,28 @@ func TestOrderStatusMappingAndRows(t *testing.T) {
 			count      int
 			filled     int
 			wantStatus broker.OrderStatus
+			wantLabel  string
 			wantReason string
 			wantAvg    *broker.PriceCents
 		}{
-			{"1 submitted", 1, 100, 0, broker.StatusSubmitted, "", nil},
-			{"2 submitted", 2, 100, 0, broker.StatusSubmitted, "", nil},
-			{"6 no fill submitted", 6, 100, 0, broker.StatusSubmitted, "", nil},
-			{"6 partial", 6, 100, 20, broker.StatusPartiallyFilled, "", pricePtr(1234)},
-			{"3 no fill submitted", 3, 100, 0, broker.StatusSubmitted, "", nil},
-			{"3 partial", 3, 100, 20, broker.StatusPartiallyFilled, "", pricePtr(1234)},
-			{"5 no fill submitted", 5, 100, 0, broker.StatusSubmitted, "", nil},
-			{"5 partial", 5, 100, 20, broker.StatusPartiallyFilled, "", pricePtr(1234)},
-			{"4 filled", 4, 100, 100, broker.StatusFilled, "", pricePtr(1234)},
-			{"7 canceled", 7, 100, 0, broker.StatusCanceled, "", nil},
-			{"8 canceled", 8, 100, 0, broker.StatusCanceled, "", nil},
-			{"9 rejected", 9, 100, 0, broker.StatusRejected, "废单", nil},
-			{"10 filled", 10, 100, 100, broker.StatusFilled, "", pricePtr(1234)},
-			{"10 partial", 10, 100, 20, broker.StatusPartiallyFilled, "", pricePtr(1234)},
-			{"10 untouched submitted", 10, 100, 0, broker.StatusSubmitted, "", nil},
-			{"unknown 11", 11, 100, 0, broker.StatusUnknown, "", nil},
-			{"unknown 0", 0, 100, 0, broker.StatusUnknown, "", nil},
+			{"1 submitted", 1, 100, 0, broker.StatusSubmitted, "未报", "", nil},
+			{"2 submitted", 2, 100, 0, broker.StatusSubmitted, "已报", "", nil},
+			{"3 no fill partial", 3, 100, 0, broker.StatusPartiallyFilled, "部成", "", nil},
+			{"3 partial", 3, 100, 20, broker.StatusPartiallyFilled, "部成", "", pricePtr(1234)},
+			{"4 filled", 4, 100, 100, broker.StatusFilled, "已成", "", pricePtr(1234)},
+			{"4 filled with short trade count", 4, 100, 50, broker.StatusFilled, "已成", "", pricePtr(1234)},
+			{"5 no fill partial", 5, 100, 0, broker.StatusPartiallyFilled, "部成待撤", "", nil},
+			{"5 partial", 5, 100, 20, broker.StatusPartiallyFilled, "部成待撤", "", pricePtr(1234)},
+			{"6 no fill partial", 6, 100, 0, broker.StatusPartiallyFilled, "已报待撤", "", nil},
+			{"6 partial", 6, 100, 20, broker.StatusPartiallyFilled, "已报待撤", "", pricePtr(1234)},
+			{"7 canceled", 7, 100, 0, broker.StatusCanceled, "部撤", "", nil},
+			{"8 canceled", 8, 100, 0, broker.StatusCanceled, "已撤", "", nil},
+			{"9 rejected", 9, 100, 0, broker.StatusRejected, "废单", "废单", nil},
+			{"10 submitted", 10, 100, 0, broker.StatusSubmitted, "撤单失败", "", nil},
+			{"10 partial submitted", 10, 100, 20, broker.StatusSubmitted, "撤单失败", "", pricePtr(1234)},
+			{"10 filled submitted", 10, 100, 100, broker.StatusSubmitted, "撤单失败", "", pricePtr(1234)},
+			{"unknown 11", 11, 100, 0, broker.StatusSubmitted, "未知", "", nil},
+			{"unknown 0", 0, 100, 0, broker.StatusSubmitted, "未知", "", nil},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -135,8 +211,8 @@ func TestOrderStatusMappingAndRows(t *testing.T) {
 					t.Fatalf("list = %+v", list)
 				}
 				it := list.Items[0]
-				if it.Status != tc.wantStatus || it.RawStatus != fmt.Sprint(tc.status) || it.RejectReason != tc.wantReason {
-					t.Fatalf("item = %+v, want status=%s reason=%q", it, tc.wantStatus, tc.wantReason)
+				if it.Status != tc.wantStatus || it.RawStatus != tc.wantLabel || it.RejectReason != tc.wantReason {
+					t.Fatalf("item = %+v, want status=%s label=%q reason=%q", it, tc.wantStatus, tc.wantLabel, tc.wantReason)
 				}
 				if tc.wantAvg == nil {
 					if it.AvgPriceCents != nil {
@@ -155,75 +231,68 @@ func TestOrderStatusMappingAndRows(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid rows skipped and Complete false", func(t *testing.T) {
-		base := orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 0, 0, ts)
-		rows := []struct {
-			name string
-			row  string
-		}{
-			{"status4 insufficient", orderJSON("o1", "600000", 4, 1, 2, 1234, 100, 50, 1234, ts)},
-			{"tradeCount over count", orderJSON("o1", "600000", 1, 1, 2, 1234, 10, 11, 0, ts)},
-			{"bad drt", orderJSON("o1", "600000", 1, 3, 2, 1234, 100, 0, 0, ts)},
-			{"BJ secCode", orderJSON("o1", "830799", 1, 1, 2, 1234, 100, 0, 0, ts)},
-			{"priceDec high", orderJSON("o1", "600000", 1, 1, 4, 1234, 100, 0, 0, ts)},
-			{"priceDec negative", orderJSON("o1", "600000", 1, 1, -1, 1234, 100, 0, 0, ts)},
-			{"sub-cent avg", orderJSON("o1", "600000", 1, 1, 3, 12345, 100, 1, 12345, ts)},
-			{"negative count", orderJSON("o1", "600000", 1, 1, 2, 1234, -1, 0, 0, ts)},
-			{"negative tradePrice", orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 1, -1, ts)},
-		}
-		missing := []struct {
-			field string
-			old   string
-		}{
-			{"id", `"id":"o1",`},
-			{"secCode", `"secCode":"600000",`},
-			{"status", `"status":1,`},
-			{"drt", `"drt":1,`},
-			{"priceDec", `"priceDec":2,`},
-			{"price", `"price":1234,`},
-			{"count", `"count":100,`},
-			{"tradeCount", `"tradeCount":0,`},
-			{"time", fmt.Sprintf(`,"time":%d`, ts)},
-		}
-		for _, m := range missing {
-			rows = append(rows, struct {
-				name string
-				row  string
-			}{"missing " + m.field, strings.Replace(base, m.old, "", 1)})
-		}
-		for _, tc := range rows {
-			t.Run(tc.name, func(t *testing.T) {
-				h := newHarness(t, func(req *http.Request, body string) (*http.Response, error) {
-					return jsonResponse(ordersEnvelope(tc.row)), nil
-				})
-				list, err := h.adapter.Orders(context.Background(), broker.OrderQuery{})
-				if err != nil {
-					t.Fatalf("orders: %v", err)
-				}
-				if list.Complete || len(list.Items) != 0 {
-					t.Fatalf("list = %+v", list)
-				}
-			})
-		}
-	})
-
-	t.Run("optional tradePrice and priceDec scaling", func(t *testing.T) {
+	t.Run("lenient field defaults and edge values", func(t *testing.T) {
 		base := orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 0, 0, ts)
 		cases := []struct {
-			name     string
-			row      string
-			wantAvg  *broker.PriceCents
-			complete bool
+			name  string
+			row   string
+			check func(t *testing.T, list broker.OrderList)
 		}{
-			{"tradePrice zero with fills", orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 10, 0, ts), nil, true},
-			{"no fills with tradePrice", orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 0, 5000, ts), nil, true},
-			{"tradePrice missing", `{"id":"o1","secCode":"600000","status":1,"drt":1,"priceDec":2,"price":1234,"count":100,"tradeCount":10,"time":` + fmt.Sprint(ts) + `}`, nil, true},
-			{"priceDec 0", orderJSON("o1", "600000", 1, 1, 0, 1234, 100, 1, 1234, ts), pricePtr(123400), true},
-			{"priceDec 1", orderJSON("o1", "600000", 1, 1, 1, 1234, 100, 1, 1234, ts), pricePtr(12340), true},
-			{"priceDec 2", orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 1, 1234, ts), pricePtr(1234), true},
-			{"priceDec 3 exact", orderJSON("o1", "600000", 1, 1, 3, 12340, 100, 1, 12340, ts), pricePtr(1234), true},
-			{"priceDec 3 subcent", orderJSON("o1", "600000", 1, 1, 3, 1234, 100, 1, 12345, ts), nil, false},
-			{"tradeAmount ignored", strings.Replace(base, `"id":"o1",`, `"id":"o1","tradeAmount":{"any":123},`, 1), nil, true},
+			{"tradeCount over count kept", orderJSON("o1", "600000", 1, 1, 2, 1234, 10, 11, 0, ts), func(t *testing.T, list broker.OrderList) {
+				if !list.Complete || len(list.Items) != 1 || list.Items[0].Qty != 10 || list.Items[0].FilledQty != 11 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"bad drt maps buy", orderJSON("o1", "600000", 1, 3, 2, 1234, 100, 0, 0, ts), func(t *testing.T, list broker.OrderList) {
+				if !list.Complete || len(list.Items) != 1 || list.Items[0].Side != broker.SideBuy {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"priceDec 4 rounds cents", orderJSON("o1", "600000", 1, 1, 4, 1234, 100, 0, 0, ts), func(t *testing.T, list broker.OrderList) {
+				if !list.Complete || len(list.Items) != 1 || list.Items[0].LimitPriceCents == nil || *list.Items[0].LimitPriceCents != 12 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"priceDec negative clamps zero", orderJSON("o1", "600000", 1, 1, -1, 1234, 100, 0, 0, ts), func(t *testing.T, list broker.OrderList) {
+				if !list.Complete || len(list.Items) != 1 || list.Items[0].LimitPriceCents == nil || *list.Items[0].LimitPriceCents != 123400 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"priceDec 3 sub-cent rounds", orderJSON("o1", "600000", 1, 1, 3, 1234, 100, 1, 12345, ts), func(t *testing.T, list broker.OrderList) {
+				if !list.Complete || len(list.Items) != 1 || list.Items[0].AvgPriceCents == nil || *list.Items[0].AvgPriceCents != 1235 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"negative count clamps zero", orderJSON("o1", "600000", 1, 1, 2, 1234, -1, 0, 0, ts), func(t *testing.T, list broker.OrderList) {
+				if !list.Complete || len(list.Items) != 1 || list.Items[0].Qty != 0 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"negative tradePrice falls back to limit", orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 1, -1, ts), func(t *testing.T, list broker.OrderList) {
+				if !list.Complete || len(list.Items) != 1 || list.Items[0].AvgPriceCents == nil || *list.Items[0].AvgPriceCents != 1234 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"tradePrice zero with fills falls back", orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 10, 0, ts), func(t *testing.T, list broker.OrderList) {
+				if !list.Complete || len(list.Items) != 1 || list.Items[0].AvgPriceCents == nil || *list.Items[0].AvgPriceCents != 1234 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"missing id invalid", `{"secCode":"600000","status":1}`, func(t *testing.T, list broker.OrderList) {
+				if list.Complete || len(list.Items) != 0 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"missing secCode invalid", strings.Replace(base, `"secCode":"600000",`, "", 1), func(t *testing.T, list broker.OrderList) {
+				if list.Complete || len(list.Items) != 0 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
+			{"unsupported BJ symbol skipped", orderJSON("o1", "830799", 1, 1, 2, 1234, 100, 0, 0, ts), func(t *testing.T, list broker.OrderList) {
+				if list.Complete || len(list.Items) != 0 {
+					t.Fatalf("list=%+v", list)
+				}
+			}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -234,42 +303,60 @@ func TestOrderStatusMappingAndRows(t *testing.T) {
 				if err != nil {
 					t.Fatalf("orders: %v", err)
 				}
-				if list.Complete != tc.complete {
-					t.Fatalf("complete=%v want %v", list.Complete, tc.complete)
-				}
-				if !tc.complete {
-					if len(list.Items) != 0 {
-						t.Fatalf("expected skipped row, got %+v", list.Items)
-					}
-					return
-				}
-				if len(list.Items) != 1 {
-					t.Fatalf("items = %+v", list.Items)
-				}
-				got := list.Items[0].AvgPriceCents
-				if tc.wantAvg == nil {
-					if got != nil {
-						t.Fatalf("avg = %v want nil", *got)
-					}
-				} else if got == nil || *got != *tc.wantAvg {
-					t.Fatalf("avg = %v want %v", got, *tc.wantAvg)
-				}
+				tc.check(t, list)
 			})
 		}
 	})
 
-	t.Run("orders field missing or null is decode error, [] is valid", func(t *testing.T) {
+	t.Run("missing numeric fields default to zero", func(t *testing.T) {
+		row := `{"id":"o1","secCode":"600000"}`
+		from := time.Date(1970, 1, 1, 0, 0, 0, 0, beijingLocation)
+		to := from
+		h := newHarness(t, func(req *http.Request, body string) (*http.Response, error) {
+			return jsonResponse(ordersEnvelope(row)), nil
+		})
+		list, err := h.adapter.Orders(context.Background(), broker.OrderQuery{From: &from, To: &to})
+		if err != nil {
+			t.Fatalf("orders: %v", err)
+		}
+		if !list.Complete || len(list.Items) != 1 {
+			t.Fatalf("list=%+v", list)
+		}
+		it := list.Items[0]
+		if it.Status != broker.StatusSubmitted || it.RawStatus != "未知" || it.Side != broker.SideBuy || it.Qty != 0 || it.FilledQty != 0 || it.LimitPriceCents != nil || it.AvgPriceCents != nil {
+			t.Fatalf("item=%+v", it)
+		}
+		if it.OrderTime.In(beijingLocation).Format("20060102150405") != "19700101080000" {
+			t.Fatalf("time=%v", it.OrderTime)
+		}
+	})
+
+	t.Run("missing timestamp defaults to 1970 and is filtered from today", func(t *testing.T) {
+		row := strings.Replace(orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 0, 0, ts), fmt.Sprintf(`,"time":%d`, ts), "", 1)
+		h := newHarness(t, func(req *http.Request, body string) (*http.Response, error) {
+			return jsonResponse(ordersEnvelope(row)), nil
+		})
+		list, err := h.adapter.Orders(context.Background(), broker.OrderQuery{})
+		if err != nil {
+			t.Fatalf("orders: %v", err)
+		}
+		if !list.Complete || len(list.Items) != 0 {
+			t.Fatalf("list=%+v", list)
+		}
+	})
+
+	t.Run("orders field missing or null is empty, [] is valid", func(t *testing.T) {
 		cases := []struct {
-			name      string
-			body      string
-			wantKind  broker.ErrorKind
-			wantEmpty bool
+			name string
+			body string
 		}{
-			{"missing orders", `{"code":200,"data":{}}`, broker.ErrDecode, false},
-			{"null orders", `{"code":200,"data":{"orders":null}}`, broker.ErrDecode, false},
-			{"wrong orders type", `{"code":200,"data":{"orders":"x"}}`, broker.ErrDecode, false},
-			{"empty orders", `{"code":200,"data":{"orders":[]}}`, "", true},
-			{"data null", `{"code":200,"data":null}`, broker.ErrDecode, false},
+			{"missing orders", `{"code":200,"data":{}}`},
+			{"null orders", `{"code":200,"data":{"orders":null}}`},
+			{"wrong orders type", `{"code":200,"data":{"orders":"x"}}`},
+			{"empty orders", `{"code":200,"data":{"orders":[]}}`},
+			{"data null", `{"code":200,"data":null}`},
+			{"data missing", `{"code":200}`},
+			{"data array", `{"code":200,"data":[]}`},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -277,13 +364,6 @@ func TestOrderStatusMappingAndRows(t *testing.T) {
 					return jsonResponse(tc.body), nil
 				})
 				list, err := h.adapter.Orders(context.Background(), broker.OrderQuery{})
-				if tc.wantKind != "" {
-					requireBrokerErr(t, err, tc.wantKind)
-					if list.Complete {
-						t.Fatalf("expected Complete=false on error")
-					}
-					return
-				}
 				if err != nil {
 					t.Fatalf("orders: %v", err)
 				}
@@ -296,7 +376,7 @@ func TestOrderStatusMappingAndRows(t *testing.T) {
 
 	t.Run("mixed valid and invalid rows", func(t *testing.T) {
 		valid := orderJSON("o1", "600000", 1, 1, 2, 1234, 100, 0, 0, ts)
-		invalid := orderJSON("o2", "000001", 1, 1, 4, 1234, 100, 0, 0, ts)
+		invalid := `{"secCode":"000001","status":1}`
 		h := newHarness(t, func(req *http.Request, body string) (*http.Response, error) {
 			return jsonResponse(ordersEnvelope(valid, invalid)), nil
 		})
@@ -384,9 +464,27 @@ func TestOrdersQueryFiltersSortLimit(t *testing.T) {
 			t.Fatalf("list=%+v err=%v", list, err)
 		}
 	})
+	t.Run("history range filters locally", func(t *testing.T) {
+		from30 := time.Date(2026, 12, 30, 0, 0, 0, 0, beijingLocation)
+		to30 := from30
+		h := newOrdersHarness()
+		list, err := h.adapter.Orders(context.Background(), broker.OrderQuery{From: &from30, To: &to30})
+		if err != nil || !list.Complete || ids(list) != "old" {
+			t.Fatalf("day30 list=%+v err=%v ids=%s", list, err, ids(list))
+		}
+		from := time.Date(2026, 12, 30, 0, 0, 0, 0, beijingLocation)
+		to := time.Date(2026, 12, 31, 0, 0, 0, 0, beijingLocation)
+		h = newOrdersHarness()
+		list, err = h.adapter.Orders(context.Background(), broker.OrderQuery{From: &from, To: &to})
+		if err != nil || !list.Complete || ids(list) != "old,a,b,c,d,e,f" {
+			t.Fatalf("range list=%+v err=%v ids=%s", list, err, ids(list))
+		}
+	})
 	t.Run("validation errors no request", func(t *testing.T) {
 		from := time.Date(2026, 12, 30, 0, 0, 0, 0, beijingLocation)
 		to := time.Date(2026, 12, 31, 0, 0, 0, 0, beijingLocation)
+		reversedFrom := to
+		reversedTo := from
 		cases := []struct {
 			name string
 			q    broker.OrderQuery
@@ -394,7 +492,7 @@ func TestOrdersQueryFiltersSortLimit(t *testing.T) {
 		}{
 			{"only from", broker.OrderQuery{From: &from}, broker.ErrInvalidInput},
 			{"only to", broker.OrderQuery{To: &to}, broker.ErrInvalidInput},
-			{"range unsupported", broker.OrderQuery{From: &from, To: &to}, broker.ErrUnsupported},
+			{"from after to", broker.OrderQuery{From: &reversedFrom, To: &reversedTo}, broker.ErrInvalidInput},
 			{"empty ref id", broker.OrderQuery{Ref: &broker.OrderRef{ID: " "}}, broker.ErrInvalidInput},
 			{"invalid ref symbol", broker.OrderQuery{Ref: &broker.OrderRef{ID: "x", Symbol: "830799.BJ"}}, broker.ErrInvalidInput},
 			{"invalid symbol filter", broker.OrderQuery{Symbol: "600000.SZ"}, broker.ErrInvalidInput},
@@ -429,7 +527,7 @@ func TestOrdersQueryFiltersSortLimit(t *testing.T) {
 	})
 	t.Run("ref not found with invalid row stays incomplete", func(t *testing.T) {
 		valid := orderJSON("o1", "600000", 1, 1, 2, 100, 100, 0, 0, ts(31, 9, 30))
-		invalid := orderJSON("o2", "600000", 1, 1, 5, 100, 100, 0, 0, ts(31, 9, 30))
+		invalid := `{"secCode":"600000","status":1,"time":1798680600}`
 		h := newHarness(t, func(req *http.Request, b string) (*http.Response, error) {
 			return jsonResponse(ordersEnvelope(valid, invalid)), nil
 		})
@@ -469,12 +567,21 @@ func TestOrdersQueryFiltersSortLimit(t *testing.T) {
 		_, err := h.adapter.Orders(context.Background(), broker.OrderQuery{})
 		requireBrokerErr(t, err, broker.ErrBrokerAPI)
 	})
-	t.Run("trades unsupported", func(t *testing.T) {
+	t.Run("trades synthesize fills from orders", func(t *testing.T) {
 		h := newOrdersHarness()
-		_, err := h.adapter.Trades(context.Background(), broker.TradeQuery{Symbol: "600000.SH"})
-		requireBrokerErr(t, err, broker.ErrUnsupported)
-		if len(h.requests()) != 0 {
-			t.Fatalf("trades should not request")
+		list, err := h.adapter.Trades(context.Background(), broker.TradeQuery{Symbol: "600000.SH"})
+		if err != nil {
+			t.Fatalf("trades: %v", err)
+		}
+		if !list.Complete || len(list.Items) != 1 {
+			t.Fatalf("list=%+v", list)
+		}
+		fill := list.Items[0]
+		if fill.Ref.ID != "c" || fill.Ref.Symbol != "600000.SH" || fill.TradeID != "c-100" || fill.PriceCents != 10000 || fill.Qty != 100 || !fill.TradedAt.Equal(time.Unix(ts(31, 10, 0), 0)) {
+			t.Fatalf("fill=%+v", fill)
+		}
+		if len(h.requests()) != 1 {
+			t.Fatalf("requests=%d", len(h.requests()))
 		}
 	})
 }
@@ -548,12 +655,14 @@ func TestSubmitPayloadAndResponses(t *testing.T) {
 			want string
 		}{
 			{"string", `"abc"`, "abc"},
-			{"number", `12345`, "12345"},
+			{"number ignored", `12345`, ""},
 			{"orderID", `{"orderID":"o1"}`, "o1"},
 			{"orderId", `{"orderId":"o2"}`, "o2"},
 			{"id", `{"id":"o3"}`, "o3"},
 			{"result orderID", `{"result":{"orderID":"o4"}}`, "o4"},
 			{"precedence", `{"orderID":"first","orderId":"second","id":"third"}`, "first"},
+			{"numeric orderID stops fallback", `{"orderID":123,"id":"x"}`, ""},
+			{"whitespace trimmed", `{"orderID":"  o5  "}`, "o5"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -571,7 +680,7 @@ func TestSubmitPayloadAndResponses(t *testing.T) {
 		}
 	})
 
-	t.Run("missing or invalid id is decode maybe sent", func(t *testing.T) {
+	t.Run("success without order id is accepted", func(t *testing.T) {
 		bodies := []struct {
 			name string
 			body string
@@ -588,10 +697,12 @@ func TestSubmitPayloadAndResponses(t *testing.T) {
 				h := newHarness(t, func(req *http.Request, b string) (*http.Response, error) {
 					return jsonResponse(tc.body), nil
 				})
-				_, err := h.adapter.Submit(context.Background(), broker.OrderRequest{Symbol: "600000.SH", Side: broker.SideBuy, Qty: 1, PriceCents: 100})
-				be := requireBrokerErr(t, err, broker.ErrDecode)
-				if !be.MaybeSent {
-					t.Fatalf("expected MaybeSent=true")
+				res, err := h.adapter.Submit(context.Background(), broker.OrderRequest{Symbol: "600000.SH", Side: broker.SideBuy, Qty: 1, PriceCents: 100})
+				if err != nil {
+					t.Fatalf("submit: %v", err)
+				}
+				if res.Outcome != broker.SubmitAccepted || res.Ref.ID != "" || res.Ref.Symbol != "600000.SH" {
+					t.Fatalf("res=%+v", res)
 				}
 			})
 		}
@@ -633,20 +744,23 @@ func TestSubmitPayloadAndResponses(t *testing.T) {
 			{"business rejected", func() (*http.Response, error) {
 				return jsonResponse(`{"code":500,"message":"资金不足","data":null}`), nil
 			}, "", false, true, "资金不足"},
-			{"rate code", func() (*http.Response, error) { return jsonResponse(fixture(t, "rate_limited.json")), nil }, broker.ErrRateLimited, false, false, ""},
-			{"rate wins auth", func() (*http.Response, error) {
+			{"business rejected default message", func() (*http.Response, error) {
+				return jsonResponse(`{"code":500,"data":null}`), nil
+			}, "", false, true, "妙想下单失败"},
+			{"rate keyword rejected", func() (*http.Response, error) { return jsonResponse(fixture(t, "rate_limited.json")), nil }, "", false, true, "请求过于频繁，请稍后再试"},
+			{"rate wins auth rejected", func() (*http.Response, error) {
 				return jsonResponse(`{"code":401,"message":"apikey无效 too many requests"}`), nil
-			}, broker.ErrRateLimited, false, false, ""},
-			{"auth code", func() (*http.Response, error) {
+			}, "", false, true, "apikey无效 too many requests"},
+			{"auth keyword rejected", func() (*http.Response, error) {
 				return jsonResponse(`{"code":401,"message":"apikey无效","data":null}`), nil
-			}, broker.ErrAuthFailed, false, false, ""},
+			}, "", false, true, "apikey无效"},
 			{"http 500", func() (*http.Response, error) { return rawResponse(500, "bad test-key"), nil }, broker.ErrBrokerAPI, true, false, ""},
 			{"http 503", func() (*http.Response, error) { return rawResponse(503, "down"), nil }, broker.ErrBrokerAPI, true, false, ""},
 			{"http 429", func() (*http.Response, error) { return rawResponse(429, "slow", "Retry-After", "3"), nil }, broker.ErrRateLimited, true, false, ""},
 			{"http 401", func() (*http.Response, error) { return rawResponse(401, "no"), nil }, broker.ErrAuthFailed, false, false, ""},
 			{"transport", func() (*http.Response, error) { return nil, errors.New("connection reset") }, broker.ErrTransport, true, false, ""},
 			{"malformed", func() (*http.Response, error) { return jsonResponse("not json"), nil }, broker.ErrDecode, true, false, ""},
-			{"missing code", func() (*http.Response, error) { return jsonResponse(`{"data":"x"}`), nil }, broker.ErrDecode, true, false, ""},
+			{"missing code rejected default", func() (*http.Response, error) { return jsonResponse(`{"data":"x"}`), nil }, "", false, true, "妙想下单失败"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -716,7 +830,6 @@ func TestCancelPayloadAndResponses(t *testing.T) {
 		cases := []broker.OrderRef{
 			{ID: "", Symbol: "600000.SH"},
 			{ID: "  ", Symbol: "600000.SH"},
-			{ID: "o1", Symbol: ""},
 			{ID: "o1", Symbol: "830799.BJ"},
 			{ID: "o1", Symbol: "600000.SZ"},
 			{ID: "o1", Symbol: "600000"},
@@ -734,6 +847,50 @@ func TestCancelPayloadAndResponses(t *testing.T) {
 		}
 	})
 
+	t.Run("cancel by id resolves stock code from orders", func(t *testing.T) {
+		ts := time.Date(2026, 12, 31, 9, 30, 0, 0, beijingLocation).Unix()
+		row := orderJSON("o1", "000001", 2, 1, 2, 100, 100, 0, 0, ts)
+		h := newHarness(t, func(req *http.Request, b string) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/base/api/claw/mockTrading/orders":
+				return jsonResponse(ordersEnvelope(row)), nil
+			case "/base/api/claw/mockTrading/cancel":
+				return jsonResponse(`{"code":200,"message":"ok","data":{}}`), nil
+			default:
+				t.Fatalf("unexpected path %s", req.URL.Path)
+				return nil, nil
+			}
+		})
+		if _, err := h.adapter.Orders(context.Background(), broker.OrderQuery{}); err != nil {
+			t.Fatalf("orders: %v", err)
+		}
+		res, err := h.adapter.Cancel(context.Background(), broker.OrderRef{ID: "o1"})
+		if err != nil || res.Outcome != broker.CancelSubmitted {
+			t.Fatalf("cancel res=%+v err=%v", res, err)
+		}
+		reqs := h.requests()
+		if len(reqs) != 2 || reqs[1].path != "/base/api/claw/mockTrading/cancel" {
+			t.Fatalf("reqs=%+v", reqs)
+		}
+		if !strings.Contains(reqs[1].body, `"stockCode":"000001"`) {
+			t.Fatalf("payload=%s", reqs[1].body)
+		}
+	})
+
+	t.Run("cancel by unknown id fails after one orders query", func(t *testing.T) {
+		h := newHarness(t, func(req *http.Request, b string) (*http.Response, error) {
+			if req.URL.Path != "/base/api/claw/mockTrading/orders" {
+				t.Fatalf("unexpected path %s", req.URL.Path)
+			}
+			return jsonResponse(ordersEnvelope()), nil
+		})
+		_, err := h.adapter.Cancel(context.Background(), broker.OrderRef{ID: "missing"})
+		be := requireBrokerErr(t, err, broker.ErrInvalidInput)
+		if be.MaybeSent || len(h.requests()) != 1 {
+			t.Fatalf("err=%+v reqs=%d", be, len(h.requests()))
+		}
+	})
+
 	t.Run("rejections use rmsg then message", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -745,7 +902,9 @@ func TestCancelPayloadAndResponses(t *testing.T) {
 			{"rmsg empty falls back", `{"code":500,"message":"撤单失败","data":{"rmsg":""}}`, "撤单失败"},
 			{"data null falls back", `{"code":500,"message":"撤单失败","data":null}`, "撤单失败"},
 			{"data missing falls back", `{"code":500,"message":"撤单失败"}`, "撤单失败"},
-			{"string data rmsg", `{"code":500,"message":"msg","data":"rmsg string"}`, "rmsg string"},
+			{"string data ignored", `{"code":500,"message":"msg","data":"rmsg string"}`, "msg"},
+			{"rate keyword", fixture(t, "rate_limited.json"), "请求过于频繁，请稍后再试"},
+			{"auth keyword", `{"code":401,"message":"apikey 无效","data":null}`, "apikey 无效"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -763,21 +922,20 @@ func TestCancelPayloadAndResponses(t *testing.T) {
 		}
 	})
 
-	t.Run("success ignores failure text but requires data", func(t *testing.T) {
-		h := newHarness(t, func(req *http.Request, b string) (*http.Response, error) {
-			return jsonResponse(`{"code":0,"message":"操作失败","data":{"rmsg":"失败"}}`), nil
-		})
-		res, err := h.adapter.Cancel(context.Background(), broker.OrderRef{ID: "o1", Symbol: "600000.SH"})
-		if err != nil || res.Outcome != broker.CancelSubmitted {
-			t.Fatalf("res=%+v err=%v", res, err)
-		}
-		h = newHarness(t, func(req *http.Request, b string) (*http.Response, error) {
-			return jsonResponse(`{"code":200,"message":"成功","data":null}`), nil
-		})
-		_, err = h.adapter.Cancel(context.Background(), broker.OrderRef{ID: "o1", Symbol: "600000.SH"})
-		be := requireBrokerErr(t, err, broker.ErrDecode)
-		if !be.MaybeSent {
-			t.Fatalf("cancel decode should be MaybeSent=true")
+	t.Run("success ignores message and data shape", func(t *testing.T) {
+		for _, body := range []string{
+			`{"code":0,"message":"操作失败","data":{"rmsg":"失败"}}`,
+			`{"code":200,"message":"成功","data":null}`,
+			`{"code":200,"message":"成功"}`,
+			`{"code":200,"data":[]}`,
+		} {
+			h := newHarness(t, func(req *http.Request, b string) (*http.Response, error) {
+				return jsonResponse(body), nil
+			})
+			res, err := h.adapter.Cancel(context.Background(), broker.OrderRef{ID: "o1", Symbol: "600000.SH"})
+			if err != nil || res.Outcome != broker.CancelSubmitted {
+				t.Fatalf("body=%s res=%+v err=%v", body, res, err)
+			}
 		}
 	})
 
@@ -788,14 +946,10 @@ func TestCancelPayloadAndResponses(t *testing.T) {
 			kind      broker.ErrorKind
 			maybeSent bool
 		}{
-			{"rate code", func() (*http.Response, error) { return jsonResponse(fixture(t, "rate_limited.json")), nil }, broker.ErrRateLimited, false},
 			{"http 429", func() (*http.Response, error) { return rawResponse(429, "slow"), nil }, broker.ErrRateLimited, true},
 			{"http 500", func() (*http.Response, error) { return rawResponse(500, "bad test-key"), nil }, broker.ErrBrokerAPI, true},
 			{"transport", func() (*http.Response, error) { return nil, errors.New("reset") }, broker.ErrTransport, true},
 			{"malformed", func() (*http.Response, error) { return jsonResponse("not json"), nil }, broker.ErrDecode, true},
-			{"auth", func() (*http.Response, error) {
-				return jsonResponse(`{"code":401,"message":"apikey 无效","data":null}`), nil
-			}, broker.ErrAuthFailed, false},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

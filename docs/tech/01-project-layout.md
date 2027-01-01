@@ -128,9 +128,9 @@ type Broker interface {
 | `OrderQuery` | `From, To *time.Time`（都为空=当日当前委托；都非空=日期区间含端点；只填一个→`InvalidInput`）、`Symbol`、`Ref *OrderRef`、`OpenOnly bool`、`Limit int` |
 | `OrderList` | `Items []RemoteOrder`、`Complete bool`（命中 Limit/上游截断时为 false；风控/认领遇 false 一律 fail-closed） |
 | `TradeQuery` | `From, To *time.Time`、`Symbol`、`Ref *OrderRef`、`Limit int` |
-| `TradeList` | `Items []RemoteFill`、`Complete bool`；妙想不支持逐笔成交（`OrderReportsComplete=false`），调用返回 `Unsupported` |
-| `RemoteOrder` | `Ref`、`Symbol`、`Side`、`Qty`、`FilledQty`、`AvgPriceCents?`、`Status`（`submitted`/`partially_filled`/`filled`/`canceled`/`rejected`/`unknown`）、`RawStatus`（未识别状态为 `unknown`）、`RejectReason`、`OrderTime` |
-| `RemoteFill` | `Ref`、`TradeID`（EMTL `Cjbh`；妙想为空）、`PriceCents`、`Qty`、`TradedAt` |
+| `TradeList` | `Items []RemoteFill`、`Complete bool`；妙想由 `/orders` 聚合成交合成（`TradeID=id-tradeCount`），但 `OrderReportsComplete=false`，引擎不消费 `Trades` |
+| `RemoteOrder` | `Ref`、`Symbol`、`Side`、`Qty`、`FilledQty`、`AvgPriceCents?`、`Status`（`submitted`/`partially_filled`/`filled`/`canceled`/`rejected`/`unknown`）、`RawStatus`（妙想为中文状态标签，未知状态为 `未知`）、`RejectReason`、`OrderTime` |
+| `RemoteFill` | `Ref`、`TradeID`（EMTL `Cjbh`；妙想 `id-tradeCount`）、`PriceCents`、`Qty`、`TradedAt` |
 | `AccountSnapshot` | `CashCents`（**可用资金**，非总资产/冻结）、`Positions[{Symbol, TotalQty, SellableQty}]`、`ObservedAt` |
 | `Capabilities` | `OddLotSellAllowed`、`CancelIsAsync`、`OrderReportsComplete`、`HasSession`（两者均无客户端委托号，不设该能力字段/请求字段） |
 | `SessionState` | `Status`（`online`/`offline`）、`OfflineReason`（`auth_failed`/`captcha_failed`/`network`/`rate_limited`/`decrypt_failed`/`config_error`/`solver_unavailable` 等）、`NextRetryAt *time.Time` |

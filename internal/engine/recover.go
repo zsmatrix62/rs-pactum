@@ -77,7 +77,7 @@ func (e *Engine) reconcileBoundOrder(ctx context.Context, b broker.Broker, o sto
 		return nil
 	}
 	q := broker.OrderQuery{Ref: &ref, Symbol: broker.Symbol(o.Symbol)}
-	// Add trade-date window for old orders so EMTL can use history; Miaoxiang returns Unsupported for range.
+	// Add trade-date window for old orders so adapters query history by date.
 	today := market.BeijingDate(now)
 	if o.TradeDate != "" && o.TradeDate != today {
 		from, err := market.ParseBeijingDate(o.TradeDate)

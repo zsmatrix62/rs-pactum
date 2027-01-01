@@ -87,11 +87,18 @@
       "title": "Miaoxiang adapter mapping",
       "tests": [
         "TestSnapshotPositions",
+        "TestOrderStatusMappingAndRows",
         "TestOrdersQueryFiltersSortLimit",
         "TestSubmitPayloadAndResponses",
         "TestCancelPayloadAndResponses",
         "TestEnvelopeAndHTTPErrorMapping",
-        "TestRateLimitBackoffAndCooldown"
+        "TestRateLimitBackoffAndCooldown",
+        "TestRustParityEnvelopeReply",
+        "TestRustParityQuoteCache",
+        "TestRustParityTrades",
+        "TestRustParityHistoryRangeBoundaries",
+        "TestRustParityOrderStringNumbersAndDefaults",
+        "TestRustParityCancelResolvesOnFirstAttempt"
       ]
     },
     {

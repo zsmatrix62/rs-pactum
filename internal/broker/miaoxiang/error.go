@@ -30,8 +30,8 @@ func sanitizeRaw(s, apiKey string) string {
 	return s
 }
 
-func envelopeSummary(code int64, message string) string {
-	return "code=" + strconv.FormatInt(code, 10) + " message=" + message
+func envelopeSummary(code string, message string) string {
+	return "code=" + code + " message=" + message
 }
 
 func hasRateLimitKeyword(msg string) bool {

@@ -188,7 +188,7 @@ func Default() *Config {
 		},
 		Brokers: BrokersConfig{
 			EMTL:      BrokerEndpointConfig{BaseURL: "", Timeout: Duration(30 * time.Second)},
-			Miaoxiang: BrokerEndpointConfig{BaseURL: "https://mkapi2.dfcfs.com/finskillshub", Timeout: Duration(10 * time.Second)},
+			Miaoxiang: BrokerEndpointConfig{BaseURL: "https://mkapi2.dfcfs.com/finskillshub", Timeout: Duration(15 * time.Second)},
 		},
 		DataSources: DataSourcesConfig{
 			TDX:   TDXConfig{Timeout: Duration(5 * time.Second)},

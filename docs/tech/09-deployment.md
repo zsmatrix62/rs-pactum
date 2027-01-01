@@ -83,7 +83,7 @@ WantedBy=multi-user.target
 | `http.route_timeouts` | 普通 15s、登录/开户 60s、信号 30s（API 路由级；超时 `504`；券商调用超时 `503`） |
 | `http.rate_limit` | 调用方 60 req/min burst 20；events 桶 600 req/min；IP/登录桶可配；内存表容量默认 10k + TTL（06） |
 | `engine.submit_timeout` / `engine.*` | 提交 20s（`WithoutCancel`）；扫描 5s、unknown 只读核对 15s、盯单 1s、calendar 08:30/5m 退避、登录预算 N=5/M=20/冷却 1m–15m（硬锁持久化）、`pending_submit` 回收 60s、`Renew` 7200s |
-| `brokers` | `emtl.base_url`（默认 `https://jywg.18.cn`）/ `miaoxiang.base_url`（默认 `https://mkapi2.dfcfs.com/finskillshub`）与超时；不配置任何券商凭据 |
+| `brokers` | `emtl.base_url`（默认 `https://jywg.18.cn`，超时默认 30s）/ `miaoxiang.base_url`（默认 `https://mkapi2.dfcfs.com/finskillshub`，超时默认 15s）；不配置任何券商凭据 |
 | `data_sources` | `tdx` / `fuyao` 地址/超时；fuyao API Key 来自 `keys.fuyao_api_key`（不进日志）；密钥缺失为配置错误启动拒绝；网络/401/5xx 为运行时日历 fail-closed |
 | `ocr` | `mode: off|internal`（默认 off；internal 为进程内 Go OCR，模型内嵌无外部依赖）、`timeout` 默认 3s（1–5s）；旧 `socket/url/token_file/max_inflight` 字段已移除（严格 TOML）；详见 `10-ocr.md`；未配置/不可用允许启动（EMTL `config_error` 或 `solver_unavailable`，不耗预算；妙想不受影响） |
 | `audit` / `log` | 审计 16KB 上限；日志级别 info、JSON 到 stderr、时间 UTC |

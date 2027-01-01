@@ -17,7 +17,7 @@ import (
 
 const (
 	defaultBaseURL   = "https://mkapi2.dfcfs.com/finskillshub"
-	defaultTimeout   = 10 * time.Second
+	defaultTimeout   = 15 * time.Second
 	maxResponseBytes = 4 << 20
 	baseBackoff      = 2 * time.Second
 	maxBackoff       = 30 * time.Second
@@ -91,6 +91,32 @@ func (c *client) resetRateLimit() {
 	c.rateLimitUntil = time.Time{}
 }
 
+func (c *client) httpStatusError(resp *http.Response, body []byte, apiKey string, maybeSent bool) *broker.BrokerError {
+	summary := sanitizeRaw(fmt.Sprintf("http %d: %s", resp.StatusCode, string(body)), apiKey)
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		wait := c.noteRateLimited(c.clock.Now(), resp.Header.Get("Retry-After"))
+		return &broker.BrokerError{
+			Kind:       broker.ErrRateLimited,
+			MaybeSent:  maybeSent,
+			RetryAfter: wait,
+			RawSummary: summary,
+		}
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return &broker.BrokerError{
+			Kind:       broker.ErrAuthFailed,
+			MaybeSent:  false,
+			RawSummary: summary,
+		}
+	default:
+		return &broker.BrokerError{
+			Kind:       broker.ErrBrokerAPI,
+			MaybeSent:  maybeSent,
+			RawSummary: summary,
+		}
+	}
+}
+
 func post[T any](c *client, ctx context.Context, endpoint, apiKey string, payload []byte, maybeSent bool) (*Envelope[T], *broker.BrokerError) {
 	now := c.clock.Now()
 	if !c.rateLimitUntil.IsZero() && now.Before(c.rateLimitUntil) {
@@ -135,33 +161,12 @@ func post[T any](c *client, ctx context.Context, endpoint, apiKey string, payloa
 			RawSummary: sanitizeRaw("read response: "+err.Error(), apiKey),
 		}
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		summary := sanitizeRaw(fmt.Sprintf("http %d: %s", resp.StatusCode, string(body)), apiKey)
-		switch {
-		case resp.StatusCode == http.StatusTooManyRequests:
-			wait := c.noteRateLimited(c.clock.Now(), resp.Header.Get("Retry-After"))
-			return nil, &broker.BrokerError{
-				Kind:       broker.ErrRateLimited,
-				MaybeSent:  maybeSent,
-				RetryAfter: wait,
-				RawSummary: summary,
-			}
-		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-			return nil, &broker.BrokerError{
-				Kind:       broker.ErrAuthFailed,
-				MaybeSent:  false,
-				RawSummary: summary,
-			}
-		default:
-			return nil, &broker.BrokerError{
-				Kind:       broker.ErrBrokerAPI,
-				MaybeSent:  maybeSent,
-				RawSummary: summary,
-			}
-		}
-	}
+	non2xx := resp.StatusCode < 200 || resp.StatusCode >= 300
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
+		if non2xx {
+			return nil, c.httpStatusError(resp, body, apiKey, maybeSent)
+		}
 		return nil, &broker.BrokerError{
 			Kind:       broker.ErrDecode,
 			MaybeSent:  maybeSent,
@@ -169,44 +174,35 @@ func post[T any](c *client, ctx context.Context, endpoint, apiKey string, payloa
 		}
 	}
 	var env Envelope[T]
-	if err := json.Unmarshal(trimmed, &env); err != nil {
-		return nil, &broker.BrokerError{
-			Kind:       broker.ErrDecode,
-			MaybeSent:  maybeSent,
-			RawSummary: sanitizeRaw(fmt.Sprintf("decode response: %v body=%s", err, string(trimmed)), apiKey),
-		}
+	parseErr := json.Unmarshal(trimmed, &env)
+	if parseErr != nil && json.Valid(trimmed) {
+		// Valid JSON that is not an object (array/scalar) has no envelope fields;
+		// serde_json's parse_reply treats it as a non-success reply.
+		env = Envelope[T]{}
+		parseErr = nil
 	}
-	if env.Code == nil {
-		return nil, &broker.BrokerError{
-			Kind:       broker.ErrDecode,
-			MaybeSent:  maybeSent,
-			RawSummary: "missing code",
+	if parseErr == nil {
+		if env.success() {
+			c.resetRateLimit()
+			return &env, nil
 		}
-	}
-	code := int64(*env.Code)
-	if code == 200 || code == 0 {
-		c.resetRateLimit()
+		if hasRateLimitKeyword(env.message()) {
+			c.noteRateLimited(c.clock.Now(), resp.Header.Get("Retry-After"))
+			return &env, nil
+		}
+		if non2xx {
+			return nil, c.httpStatusError(resp, body, apiKey, maybeSent)
+		}
 		return &env, nil
 	}
-	msg := string(env.Message)
-	summary := sanitizeRaw(envelopeSummary(code, msg), apiKey)
-	if hasRateLimitKeyword(msg) {
-		wait := c.noteRateLimited(c.clock.Now(), resp.Header.Get("Retry-After"))
-		return nil, &broker.BrokerError{
-			Kind:       broker.ErrRateLimited,
-			MaybeSent:  false,
-			RetryAfter: wait,
-			RawSummary: summary,
-		}
+	if non2xx {
+		return nil, c.httpStatusError(resp, body, apiKey, maybeSent)
 	}
-	if hasAuthKeyword(msg) {
-		return nil, &broker.BrokerError{
-			Kind:       broker.ErrAuthFailed,
-			MaybeSent:  false,
-			RawSummary: summary,
-		}
+	return nil, &broker.BrokerError{
+		Kind:       broker.ErrDecode,
+		MaybeSent:  maybeSent,
+		RawSummary: sanitizeRaw(fmt.Sprintf("decode response: %v body=%s", parseErr, string(trimmed)), apiKey),
 	}
-	return &env, nil
 }
 
 var errMissingKey = errors.New("missing api key")

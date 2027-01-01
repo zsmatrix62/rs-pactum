@@ -141,33 +141,35 @@ func TestEnvelopeAndHTTPErrorMapping(t *testing.T) {
 		name     string
 		respond  func() (*http.Response, error)
 		wantKind broker.ErrorKind
+		wantCash *int64
 	}{
-		{"code string 200", func() (*http.Response, error) { return jsonResponse(pos), nil }, ""},
-		{"code number 0", func() (*http.Response, error) { return jsonResponse(fixture(t, "positions_empty.json")), nil }, ""},
+		{"code string 200", func() (*http.Response, error) { return jsonResponse(pos), nil }, "", ptrCash(1234567)},
+		{"code number 0", func() (*http.Response, error) { return jsonResponse(fixture(t, "positions_empty.json")), nil }, "", ptrCash(10050)},
 		{"business error", func() (*http.Response, error) {
 			return jsonResponse(`{"code":500,"message":"系统繁忙","data":{}}`), nil
-		}, broker.ErrBrokerAPI},
-		{"rate keyword wins over auth", func() (*http.Response, error) {
+		}, broker.ErrBrokerAPI, nil},
+		{"rate keyword business error", func() (*http.Response, error) {
 			return jsonResponse(`{"code":500,"message":"apikey invalid rate limit exceeded","data":null}`), nil
-		}, broker.ErrRateLimited},
-		{"auth keyword", func() (*http.Response, error) {
+		}, broker.ErrBrokerAPI, nil},
+		{"auth keyword business error", func() (*http.Response, error) {
 			return jsonResponse(`{"code":401,"message":"apikey无效，未授权","data":null}`), nil
-		}, broker.ErrAuthFailed},
-		{"missing code", func() (*http.Response, error) {
+		}, broker.ErrBrokerAPI, nil},
+		{"missing code is non-success", func() (*http.Response, error) {
 			return jsonResponse(`{"message":"ok","data":{"availBalance":"1","posList":[]}}`), nil
-		}, broker.ErrDecode},
-		{"invalid code", func() (*http.Response, error) {
+		}, broker.ErrBrokerAPI, nil},
+		{"invalid code is non-success", func() (*http.Response, error) {
 			return jsonResponse(`{"code":"abc","data":{}}`), nil
-		}, broker.ErrDecode},
-		{"data null", func() (*http.Response, error) { return jsonResponse(`{"code":200,"data":null}`), nil }, broker.ErrDecode},
-		{"data missing", func() (*http.Response, error) { return jsonResponse(`{"code":200}`), nil }, broker.ErrDecode},
-		{"http 401", func() (*http.Response, error) { return rawResponse(401, `{"msg":"unauthorized"}`), nil }, broker.ErrAuthFailed},
-		{"http 403", func() (*http.Response, error) { return rawResponse(403, `forbidden`), nil }, broker.ErrAuthFailed},
-		{"http 429", func() (*http.Response, error) { return rawResponse(429, `slow down`), nil }, broker.ErrRateLimited},
-		{"http 500", func() (*http.Response, error) { return rawResponse(500, `oops test-key`), nil }, broker.ErrBrokerAPI},
-		{"non json", func() (*http.Response, error) { return jsonResponse("not json"), nil }, broker.ErrDecode},
-		{"empty body", func() (*http.Response, error) { return jsonResponse(""), nil }, broker.ErrDecode},
-		{"transport", func() (*http.Response, error) { return nil, errors.New("connection reset") }, broker.ErrTransport},
+		}, broker.ErrBrokerAPI, nil},
+		{"data null is zero snapshot", func() (*http.Response, error) { return jsonResponse(`{"code":200,"data":null}`), nil }, "", ptrCash(0)},
+		{"data missing is zero snapshot", func() (*http.Response, error) { return jsonResponse(`{"code":200}`), nil }, "", ptrCash(0)},
+		{"success envelope on HTTP 500 still succeeds", func() (*http.Response, error) { return rawResponse(500, pos), nil }, "", ptrCash(1234567)},
+		{"http 401", func() (*http.Response, error) { return rawResponse(401, `{"msg":"unauthorized"}`), nil }, broker.ErrAuthFailed, nil},
+		{"http 403", func() (*http.Response, error) { return rawResponse(403, `forbidden`), nil }, broker.ErrAuthFailed, nil},
+		{"http 429", func() (*http.Response, error) { return rawResponse(429, `slow down`), nil }, broker.ErrRateLimited, nil},
+		{"http 500", func() (*http.Response, error) { return rawResponse(500, `oops test-key`), nil }, broker.ErrBrokerAPI, nil},
+		{"non json", func() (*http.Response, error) { return jsonResponse("not json"), nil }, broker.ErrDecode, nil},
+		{"empty body", func() (*http.Response, error) { return jsonResponse(""), nil }, broker.ErrDecode, nil},
+		{"transport", func() (*http.Response, error) { return nil, errors.New("connection reset") }, broker.ErrTransport, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -177,8 +179,11 @@ func TestEnvelopeAndHTTPErrorMapping(t *testing.T) {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
-				if snap.CashCents <= 0 {
-					t.Fatalf("unexpected snapshot: %+v", snap)
+				if tc.wantCash == nil || snap.CashCents != *tc.wantCash {
+					t.Fatalf("cash=%d want %v snap=%+v", snap.CashCents, tc.wantCash, snap)
+				}
+				if snap.ObservedAt.IsZero() {
+					t.Fatalf("missing observed_at")
 				}
 			} else {
 				be := requireBrokerErr(t, err, tc.wantKind)
@@ -192,6 +197,8 @@ func TestEnvelopeAndHTTPErrorMapping(t *testing.T) {
 		})
 	}
 }
+
+func ptrCash(v int64) *int64 { return &v }
 
 func TestLoginRenewLifecycle(t *testing.T) {
 	t.Run("login success stores key and confirms candidate", func(t *testing.T) {
@@ -215,15 +222,30 @@ func TestLoginRenewLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("login failure keeps old key and online state", func(t *testing.T) {
+	t.Run("login success only requires envelope success", func(t *testing.T) {
+		h := newHarnessWithKey(t, "", func(req *http.Request, body string) (*http.Response, error) {
+			return jsonResponse(`{"code":200,"message":"ok","data":null}`), nil
+		})
+		st, err := h.adapter.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{APIKey: "candidate-key"}})
+		if err != nil {
+			t.Fatalf("login: %v", err)
+		}
+		if st.Status != broker.SessionOnline || h.adapter.apiKey != "candidate-key" {
+			t.Fatalf("state=%+v key=%q", st, h.adapter.apiKey)
+		}
+	})
+
+	t.Run("login failure clears key and goes offline", func(t *testing.T) {
 		cases := []struct {
 			name     string
 			resp     *http.Response
 			wantKind broker.ErrorKind
 		}{
 			{"auth", jsonResponse(`{"code":401,"message":"apikey无效","data":null}`), broker.ErrAuthFailed},
+			{"empty message auth default", jsonResponse(`{"code":401,"data":null}`), broker.ErrAuthFailed},
+			{"rate keyword", jsonResponse(fixture(t, "rate_limited.json")), broker.ErrBrokerAPI},
 			{"temporary business", jsonResponse(`{"code":500,"message":"系统繁忙","data":null}`), broker.ErrBrokerAPI},
-			{"decode", jsonResponse(`{"code":200,"data":null}`), broker.ErrDecode},
+			{"malformed success", jsonResponse("not json"), broker.ErrDecode},
 			{"transport", &http.Response{StatusCode: 0}, broker.ErrTransport},
 		}
 		for _, tc := range cases {
@@ -236,11 +258,11 @@ func TestLoginRenewLifecycle(t *testing.T) {
 				})
 				st, err := h.adapter.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{APIKey: "new-key"}, MaxAttempts: 9})
 				be := requireBrokerErr(t, err, tc.wantKind)
-				if be.LoginAttempts != 1 {
-					t.Fatalf("login attempts = %d", be.LoginAttempts)
+				if be.LoginAttempts != 1 || be.MaybeSent {
+					t.Fatalf("login err = %+v", be)
 				}
-				if h.adapter.apiKey != "old-key" || st.Status != broker.SessionOnline {
-					t.Fatalf("old key/state lost: key=%q st=%+v", h.adapter.apiKey, st)
+				if h.adapter.apiKey != "" || st.Status != broker.SessionOffline || h.adapter.SessionState().Status != broker.SessionOffline {
+					t.Fatalf("login failure did not clear key/state: key=%q st=%+v", h.adapter.apiKey, st)
 				}
 			})
 		}
@@ -279,7 +301,7 @@ func TestLoginRenewLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("renew uses instance key and only auth failure clears it", func(t *testing.T) {
+	t.Run("renew uses instance key and never clears it", func(t *testing.T) {
 		cases := []struct {
 			name         string
 			respond      func() (*http.Response, error)
@@ -289,15 +311,17 @@ func TestLoginRenewLifecycle(t *testing.T) {
 			wantLoginAtt int
 		}{
 			{"success", func() (*http.Response, error) { return jsonResponse(fixture(t, "positions_ok.json")), nil }, "", "existing-key", broker.SessionOnline, 0},
-			{"auth clears", func() (*http.Response, error) {
+			{"success ignores null data", func() (*http.Response, error) {
+				return jsonResponse(`{"code":200,"data":null}`), nil
+			}, "", "existing-key", broker.SessionOnline, 0},
+			{"auth keeps key", func() (*http.Response, error) {
 				return jsonResponse(`{"code":401,"message":"apikey 无效","data":null}`), nil
-			}, broker.ErrAuthFailed, "", broker.SessionOffline, 1},
-			{"rate keeps", func() (*http.Response, error) { return jsonResponse(fixture(t, "rate_limited.json")), nil }, broker.ErrRateLimited, "existing-key", broker.SessionOnline, 1},
+			}, broker.ErrAuthFailed, "existing-key", broker.SessionOnline, 1},
+			{"rate keyword keeps key", func() (*http.Response, error) { return jsonResponse(fixture(t, "rate_limited.json")), nil }, broker.ErrBrokerAPI, "existing-key", broker.SessionOnline, 1},
 			{"transport keeps", func() (*http.Response, error) { return nil, errors.New("reset") }, broker.ErrTransport, "existing-key", broker.SessionOnline, 1},
 			{"business keeps", func() (*http.Response, error) {
 				return jsonResponse(`{"code":500,"message":"系统繁忙","data":null}`), nil
 			}, broker.ErrBrokerAPI, "existing-key", broker.SessionOnline, 1},
-			{"decode keeps", func() (*http.Response, error) { return jsonResponse(`{"code":200,"data":null}`), nil }, broker.ErrDecode, "existing-key", broker.SessionOnline, 1},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -352,13 +376,10 @@ func TestRateLimitBackoffAndCooldown(t *testing.T) {
 				h.clk.Advance(want)
 			}
 			_, err := h.adapter.Snapshot(context.Background())
-			be := requireBrokerErr(t, err, broker.ErrRateLimited)
-			if be.RetryAfter != want || be.MaybeSent {
-				t.Fatalf("step %d: retry=%v maybe=%v, want %v", i, be.RetryAfter, be.MaybeSent, want)
-			}
+			requireBrokerErr(t, err, broker.ErrBrokerAPI)
 			before := len(h.requests())
 			_, err = h.adapter.Snapshot(context.Background())
-			be = requireBrokerErr(t, err, broker.ErrRateLimited)
+			be := requireBrokerErr(t, err, broker.ErrRateLimited)
 			if len(h.requests()) != before {
 				t.Fatalf("cooldown issued a request")
 			}
@@ -372,8 +393,12 @@ func TestRateLimitBackoffAndCooldown(t *testing.T) {
 		if _, err := h.adapter.Snapshot(context.Background()); err != nil {
 			t.Fatalf("recovery snapshot: %v", err)
 		}
+		// expire the 2s positions cache before forcing another request
+		h.clk.Advance(2 * time.Second)
 		mode = "limit"
 		_, err := h.adapter.Snapshot(context.Background())
+		requireBrokerErr(t, err, broker.ErrBrokerAPI)
+		_, err = h.adapter.Snapshot(context.Background())
 		be := requireBrokerErr(t, err, broker.ErrRateLimited)
 		if be.RetryAfter != 2*time.Second {
 			t.Fatalf("backoff not reset: %v", be.RetryAfter)
@@ -418,16 +443,11 @@ func TestRateLimitBackoffAndCooldown(t *testing.T) {
 			return jsonResponse(fixture(t, "rate_limited.json")), nil
 		})
 		_, err := h.adapter.Snapshot(context.Background())
-		requireBrokerErr(t, err, broker.ErrRateLimited)
+		requireBrokerErr(t, err, broker.ErrBrokerAPI)
 		before := len(h.requests())
 
-		_, err = h.adapter.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{APIKey: "new-key"}})
-		be := requireBrokerErr(t, err, broker.ErrRateLimited)
-		if be.MaybeSent || be.LoginAttempts != 1 {
-			t.Fatalf("login cooldown err=%+v", be)
-		}
 		_, err = h.adapter.Renew(context.Background(), broker.RenewRequest{})
-		be = requireBrokerErr(t, err, broker.ErrRateLimited)
+		be := requireBrokerErr(t, err, broker.ErrRateLimited)
 		if be.LoginAttempts != 1 {
 			t.Fatalf("renew cooldown attempts=%d", be.LoginAttempts)
 		}
@@ -447,12 +467,27 @@ func TestRateLimitBackoffAndCooldown(t *testing.T) {
 			t.Fatalf("cancel cooldown should be MaybeSent=false")
 		}
 		_, err = h.adapter.Trades(context.Background(), broker.TradeQuery{})
-		requireBrokerErr(t, err, broker.ErrUnsupported)
+		be = requireBrokerErr(t, err, broker.ErrRateLimited)
+		if be.MaybeSent {
+			t.Fatalf("trades cooldown should be MaybeSent=false")
+		}
 		if len(h.requests()) != before {
 			t.Fatalf("cooldown issued %d requests", len(h.requests())-before)
 		}
 		if h.adapter.apiKey != "test-key" || h.adapter.SessionState().Status != broker.SessionOnline {
 			t.Fatalf("cooldown cleared key/state")
+		}
+
+		_, err = h.adapter.Login(context.Background(), broker.LoginRequest{Credential: broker.Credential{APIKey: "new-key"}})
+		be = requireBrokerErr(t, err, broker.ErrRateLimited)
+		if be.MaybeSent || be.LoginAttempts != 1 {
+			t.Fatalf("login cooldown err=%+v", be)
+		}
+		if h.adapter.apiKey != "" || h.adapter.SessionState().Status != broker.SessionOffline {
+			t.Fatalf("login failure should clear key/state")
+		}
+		if len(h.requests()) != before {
+			t.Fatalf("cooldown issued %d requests", len(h.requests())-before)
 		}
 	})
 
@@ -468,7 +503,7 @@ func TestRateLimitBackoffAndCooldown(t *testing.T) {
 			return jsonResponse(fixture(t, "positions_ok.json")), nil
 		})
 		_, err := h1.adapter.Snapshot(context.Background())
-		requireBrokerErr(t, err, broker.ErrRateLimited)
+		requireBrokerErr(t, err, broker.ErrBrokerAPI)
 		if _, err := h2.adapter.Snapshot(context.Background()); err != nil {
 			t.Fatalf("h2 affected: %v", err)
 		}

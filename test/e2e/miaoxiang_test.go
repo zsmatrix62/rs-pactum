@@ -25,7 +25,7 @@ func TestMiaoxiangReadOnlyLogin(t *testing.T) {
 		t.Skip("integration: PACTUM_MIAOXIANG_API_KEY not set")
 	}
 	base := os.Getenv("PACTUM_MIAOXIANG_BASE_URL")
-	adapter := miaoxiang.NewAdapter(miaoxiang.Config{BaseURL: base, Timeout: 10 * time.Second, Clock: clock.System()})
+	adapter := miaoxiang.NewAdapter(miaoxiang.Config{BaseURL: base, Timeout: 15 * time.Second, Clock: clock.System()})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	state, err := adapter.Login(ctx, broker.LoginRequest{Credential: broker.Credential{APIKey: apiKey}, MaxAttempts: 1})

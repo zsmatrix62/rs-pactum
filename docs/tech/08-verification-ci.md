@@ -89,7 +89,7 @@
 - 真实网络一律 `//go:build integration`，**PR 不跑**；仅 main/tag 的定时/`workflow_dispatch` + environment 审批；**禁止 `pull_request_target` 或任意分支手动触发获取 secrets**。
 - 凭据仅经 CI secret store → 环境变量注入；测试内密文写隔离测试库；使用**专用测试账户**，测试库/数据带 TTL 清理（崩溃后仍可清）；日志/制品/canary 断言不含 API Key/Authorization/密文。
 - **缺凭据/跳过在 nightly 不算通过**：nightly 缺凭据直接失败或明确标“未验证”（不得绿）；发布要求最近一次 e2e 成功或书面豁免。
-- 覆盖（对应设计 10）：开户/重开、契约创建、信号 accepted/rejected/queued、下单、成交/部分成交、撤单确认、委托查询、事件轮询、账户状态、重启自动恢复、账户离线/重登、跨调用方隔离、妙想能力口径（无会话/无客户端委托号/无逐笔成交）、测试后清理。CI 中以确定性 stub 券商 + 真实 MySQL/API handler 跑 `TestMiaoxiangFullFlowAPIServer`；真实网络全流程 `TestMiaoxiangRealSimulatedFlow` 需设置 `PACTUM_MIAOXIANG_FULL_E2E=1` 及 `PACTUM_MIAOXIANG_API_KEY`、`PACTUM_MIAOXIANG_E2E_SYMBOL`、`PACTUM_MIAOXIANG_E2E_LIMIT_CENTS`、`PACTUM_MIAOXIANG_E2E_QUANTITY`（nightly e2e job 已接线，缺凭据/参数按文档硬失败）。
+- 覆盖（对应设计 10）：开户/重开、契约创建、信号 accepted/rejected/queued、下单、成交/部分成交、撤单确认、委托查询、事件轮询、账户状态、重启自动恢复、账户离线/重登、跨调用方隔离、妙想能力口径（无会话/无客户端委托号/OrderReportsComplete=false；Trades 由委托聚合合成但不被引擎消费）、测试后清理。CI 中以确定性 stub 券商 + 真实 MySQL/API handler 跑 `TestMiaoxiangFullFlowAPIServer`；真实网络全流程 `TestMiaoxiangRealSimulatedFlow` 需设置 `PACTUM_MIAOXIANG_FULL_E2E=1` 及 `PACTUM_MIAOXIANG_API_KEY`、`PACTUM_MIAOXIANG_E2E_SYMBOL`、`PACTUM_MIAOXIANG_E2E_LIMIT_CENTS`、`PACTUM_MIAOXIANG_E2E_QUANTITY`（nightly e2e job 已接线，缺凭据/参数按文档硬失败）。
 - **EMTL 实盘绝不连**（仅协议层/fake/样本）；妙想 e2e 用测试账户，结果留档。
 
 ## 质量门禁与分支策略

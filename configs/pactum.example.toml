@@ -88,7 +88,7 @@ timeout = "30s"
 
 [brokers.miaoxiang]
 base_url = "https://mkapi2.dfcfs.com/finskillshub"
-timeout = "10s"
+timeout = "15s"
 
 [data_sources.tdx]
 base_url = "tcp://finance-host:7709"

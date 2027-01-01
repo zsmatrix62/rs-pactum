@@ -17,13 +17,30 @@ var _ broker.Broker = (*Adapter)(nil)
 
 var beijingLocation = time.FixedZone("Asia/Shanghai", 8*60*60)
 
+const quoteCacheTTL = 2 * time.Second
+
+type positionsCacheEntry struct {
+	at  time.Time
+	key string
+	env *Envelope[PositionsData]
+}
+
+type ordersCacheEntry struct {
+	at  time.Time
+	key string
+	env *Envelope[OrdersData]
+}
+
 type Adapter struct {
-	client *client
-	apiKey string
+	client         *client
+	apiKey         string
+	orderCodes     map[string]string
+	positionsCache *positionsCacheEntry
+	ordersCache    *ordersCacheEntry
 }
 
 func NewAdapter(cfg Config) *Adapter {
-	return &Adapter{client: newClient(cfg)}
+	return &Adapter{client: newClient(cfg), orderCodes: map[string]string{}}
 }
 
 func (a *Adapter) Kind() broker.BrokerKind { return broker.KindMiaoxiang }
@@ -45,6 +62,7 @@ func (a *Adapter) SessionState() broker.SessionState {
 }
 
 func mapSecCode(secCode string) (broker.Symbol, bool) {
+	secCode = strings.TrimSpace(secCode)
 	if len(secCode) != 6 {
 		return "", false
 	}
@@ -84,6 +102,106 @@ func parseSymbol(symbol broker.Symbol) (stockCode string, canonical broker.Symbo
 
 var positionsPayload = []byte(`{"moneyUnit":1}`)
 
+func cacheFresh(at, now time.Time) bool {
+	if now.Before(at) {
+		return false
+	}
+	return now.Sub(at) < quoteCacheTTL
+}
+
+func (a *Adapter) invalidateQuoteCache() {
+	a.positionsCache = nil
+	a.ordersCache = nil
+}
+
+func (a *Adapter) clearStateCaches() {
+	a.invalidateQuoteCache()
+	a.orderCodes = map[string]string{}
+}
+
+func (a *Adapter) positionsReply(ctx context.Context) (*Envelope[PositionsData], *broker.BrokerError) {
+	key := a.apiKey
+	now := a.client.clock.Now()
+	if e := a.positionsCache; e != nil && e.key == key && cacheFresh(e.at, now) {
+		return e.env, nil
+	}
+	a.positionsCache = nil
+	env, err := post[PositionsData](a.client, ctx, "positions", key, positionsPayload, false)
+	if err != nil {
+		return nil, err
+	}
+	if env.success() {
+		a.positionsCache = &positionsCacheEntry{at: now, key: key, env: env}
+	}
+	return env, nil
+}
+
+func (a *Adapter) ordersReply(ctx context.Context) (*Envelope[OrdersData], *broker.BrokerError) {
+	key := a.apiKey
+	now := a.client.clock.Now()
+	if e := a.ordersCache; e != nil && e.key == key && cacheFresh(e.at, now) {
+		return e.env, nil
+	}
+	a.ordersCache = nil
+	env, err := post[OrdersData](a.client, ctx, "orders", key, ordersPayload, false)
+	if err != nil {
+		return nil, err
+	}
+	if env.success() {
+		a.ordersCache = &ordersCacheEntry{at: now, key: key, env: env}
+	}
+	return env, nil
+}
+
+func (a *Adapter) rememberOrderCodes(data *OrdersData) {
+	if data == nil {
+		return
+	}
+	if a.orderCodes == nil {
+		a.orderCodes = map[string]string{}
+	}
+	for _, o := range data.Orders {
+		id := strings.TrimSpace(string(o.ID))
+		code := strings.TrimSpace(string(o.SecCode))
+		if id != "" && code != "" {
+			a.orderCodes[id] = code
+		}
+	}
+}
+
+func businessReplyError[T any](env *Envelope[T], apiKey, defaultMsg string) *broker.BrokerError {
+	msg := env.message()
+	summary := envelopeSummary(env.codeValue(), msg)
+	if strings.TrimSpace(msg) == "" {
+		summary = defaultMsg
+	}
+	return &broker.BrokerError{
+		Kind:       broker.ErrBrokerAPI,
+		MaybeSent:  false,
+		RawSummary: sanitizeRaw(summary, apiKey),
+	}
+}
+
+func (a *Adapter) ordersData(ctx context.Context) (*OrdersData, *broker.BrokerError) {
+	env, err := a.ordersReply(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !env.success() {
+		return nil, businessReplyError(env, a.apiKey, "妙想委托查询失败")
+	}
+	data, decErr := env.decodeData()
+	if decErr != nil {
+		return nil, &broker.BrokerError{
+			Kind:       broker.ErrDecode,
+			MaybeSent:  false,
+			RawSummary: sanitizeRaw("decode orders: "+decErr.Error(), a.apiKey),
+		}
+	}
+	a.rememberOrderCodes(data)
+	return data, nil
+}
+
 func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.SessionState, error) {
 	key := strings.TrimSpace(req.Credential.APIKey)
 	if key == "" {
@@ -91,39 +209,38 @@ func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.Se
 			Kind:          broker.ErrInvalidInput,
 			MaybeSent:     false,
 			LoginAttempts: 1,
-			RawSummary:    errMissingKey.Error(),
+			RawSummary:    "妙想 API Key 不能为空",
 		}
 	}
-	env, err := post[PositionsData](a.client, ctx, "positions", key, positionsPayload, false)
+	if a.apiKey != key {
+		a.clearStateCaches()
+	}
+	a.apiKey = key
+	env, err := a.positionsReply(ctx)
 	if err != nil {
+		a.apiKey = ""
+		a.clearStateCaches()
 		return a.SessionState(), addLoginAttempt(err)
 	}
 	if !env.success() {
+		rawMsg := env.message()
+		a.apiKey = ""
+		a.clearStateCaches()
+		kind := broker.ErrBrokerAPI
+		summary := envelopeSummary(env.codeValue(), rawMsg)
+		if strings.TrimSpace(rawMsg) == "" {
+			kind = broker.ErrAuthFailed
+			summary = "妙想 API Key 无效"
+		} else if hasAuthKeyword(rawMsg) {
+			kind = broker.ErrAuthFailed
+		}
 		return a.SessionState(), &broker.BrokerError{
-			Kind:          broker.ErrBrokerAPI,
+			Kind:          kind,
 			MaybeSent:     false,
 			LoginAttempts: 1,
-			RawSummary:    sanitizeRaw(envelopeSummary(env.codeValue(), env.message()), key),
+			RawSummary:    sanitizeRaw(summary, key),
 		}
 	}
-	data, decErr := env.decodeData()
-	if decErr != nil {
-		return a.SessionState(), &broker.BrokerError{
-			Kind:          broker.ErrDecode,
-			MaybeSent:     false,
-			LoginAttempts: 1,
-			RawSummary:    sanitizeRaw("decode positions: "+decErr.Error(), key),
-		}
-	}
-	if _, err := a.snapshotFromData(data); err != nil {
-		return a.SessionState(), &broker.BrokerError{
-			Kind:          broker.ErrDecode,
-			MaybeSent:     false,
-			LoginAttempts: 1,
-			RawSummary:    sanitizeRaw("invalid positions: "+err.Error(), key),
-		}
-	}
-	a.apiKey = key
 	return broker.SessionState{Status: broker.SessionOnline}, nil
 }
 
@@ -137,36 +254,25 @@ func (a *Adapter) Renew(ctx context.Context, req broker.RenewRequest) (broker.Se
 			RawSummary:    errMissingKey.Error(),
 		}
 	}
-	env, err := post[PositionsData](a.client, ctx, "positions", key, positionsPayload, false)
+	env, err := a.positionsReply(ctx)
 	if err != nil {
-		if err.Kind == broker.ErrAuthFailed {
-			a.apiKey = ""
-		}
 		return a.SessionState(), addLoginAttempt(err)
 	}
 	if !env.success() {
-		return a.SessionState(), &broker.BrokerError{
-			Kind:          broker.ErrBrokerAPI,
-			MaybeSent:     false,
-			LoginAttempts: 1,
-			RawSummary:    sanitizeRaw(envelopeSummary(env.codeValue(), env.message()), key),
+		rawMsg := env.message()
+		kind := broker.ErrBrokerAPI
+		if hasAuthKeyword(rawMsg) {
+			kind = broker.ErrAuthFailed
 		}
-	}
-	data, decErr := env.decodeData()
-	if decErr != nil {
-		return a.SessionState(), &broker.BrokerError{
-			Kind:          broker.ErrDecode,
-			MaybeSent:     false,
-			LoginAttempts: 1,
-			RawSummary:    sanitizeRaw("decode positions: "+decErr.Error(), key),
+		summary := envelopeSummary(env.codeValue(), rawMsg)
+		if strings.TrimSpace(rawMsg) == "" {
+			summary = "妙想会话校验失败"
 		}
-	}
-	if _, err := a.snapshotFromData(data); err != nil {
 		return a.SessionState(), &broker.BrokerError{
-			Kind:          broker.ErrDecode,
+			Kind:          kind,
 			MaybeSent:     false,
 			LoginAttempts: 1,
-			RawSummary:    sanitizeRaw("invalid positions: "+err.Error(), key),
+			RawSummary:    sanitizeRaw(summary, key),
 		}
 	}
 	return broker.SessionState{Status: broker.SessionOnline}, nil
@@ -174,48 +280,41 @@ func (a *Adapter) Renew(ctx context.Context, req broker.RenewRequest) (broker.Se
 
 func (a *Adapter) snapshotFromData(data *PositionsData) (broker.AccountSnapshot, error) {
 	if data == nil {
-		return broker.AccountSnapshot{}, errors.New("nil positions data")
+		data = &PositionsData{}
 	}
 	cash, err := data.AvailBalance.Cents()
 	if err != nil {
-		return broker.AccountSnapshot{}, fmt.Errorf("availBalance: %w", err)
+		cash = 0
 	}
 	if cash < 0 {
 		return broker.AccountSnapshot{}, errors.New("negative availBalance")
 	}
-	if data.PosList == nil {
-		return broker.AccountSnapshot{}, errors.New("missing posList")
-	}
 	positions := make([]broker.Position, 0, len(data.PosList))
-	seen := make(map[broker.Symbol]struct{}, len(data.PosList))
 	for _, p := range data.PosList {
 		sym, ok := mapSecCode(string(p.SecCode))
 		if !ok {
-			return broker.AccountSnapshot{}, fmt.Errorf("invalid secCode %q", string(p.SecCode))
+			continue
 		}
-		if p.Count == nil || p.AvailCount == nil {
-			return broker.AccountSnapshot{}, errors.New("missing count or availCount")
+		var total, avail int64
+		if p.Count != nil {
+			total = int64(*p.Count)
 		}
-		total := int64(*p.Count)
-		avail := int64(*p.AvailCount)
-		if total < 0 || avail < 0 {
-			return broker.AccountSnapshot{}, errors.New("negative position quantity")
+		if p.AvailCount != nil {
+			avail = int64(*p.AvailCount)
 		}
-		if _, dup := seen[sym]; dup {
-			return broker.AccountSnapshot{}, fmt.Errorf("duplicate position %s", sym)
+		if total < 0 {
+			total = 0
 		}
-		seen[sym] = struct{}{}
-		sellable := avail
-		if sellable > total {
-			sellable = total
+		if avail < 0 {
+			avail = 0
 		}
-		if sellable < 0 {
-			sellable = 0
+		if avail > total {
+			avail = total
 		}
 		positions = append(positions, broker.Position{
 			Symbol:      sym,
 			TotalQty:    broker.Qty(total),
-			SellableQty: broker.Qty(sellable),
+			SellableQty: broker.Qty(avail),
 		})
 	}
 	return broker.AccountSnapshot{
@@ -229,16 +328,12 @@ func (a *Adapter) Snapshot(ctx context.Context) (broker.AccountSnapshot, error) 
 	if a.apiKey == "" {
 		return broker.AccountSnapshot{}, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: errMissingKey.Error()}
 	}
-	env, err := post[PositionsData](a.client, ctx, "positions", a.apiKey, positionsPayload, false)
+	env, err := a.positionsReply(ctx)
 	if err != nil {
 		return broker.AccountSnapshot{}, err
 	}
 	if !env.success() {
-		return broker.AccountSnapshot{}, &broker.BrokerError{
-			Kind:       broker.ErrBrokerAPI,
-			MaybeSent:  false,
-			RawSummary: sanitizeRaw(envelopeSummary(env.codeValue(), env.message()), a.apiKey),
-		}
+		return broker.AccountSnapshot{}, businessReplyError(env, a.apiKey, "妙想持仓查询失败")
 	}
 	data, decErr := env.decodeData()
 	if decErr != nil {
@@ -276,12 +371,23 @@ func formatYuanCents(cents int64) string {
 
 var ordersPayload = []byte(`{"fltOrderDrt":0,"fltOrderStatus":0}`)
 
-func validateOrderQuery(q broker.OrderQuery) (symbolFilter broker.Symbol, refSymbol broker.Symbol, err error) {
-	if (q.From == nil) != (q.To == nil) {
-		return "", "", &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "only one of From/To set"}
+func validateTimeRange(from, to *time.Time) *broker.BrokerError {
+	if (from == nil) != (to == nil) {
+		return &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "only one of From/To set"}
 	}
-	if q.From != nil && q.To != nil {
-		return "", "", &broker.BrokerError{Kind: broker.ErrUnsupported, MaybeSent: false, RawSummary: "historical order range unsupported"}
+	if from != nil {
+		fd := from.In(beijingLocation).Format("2006-01-02")
+		td := to.In(beijingLocation).Format("2006-01-02")
+		if fd > td {
+			return &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "From must not be after To"}
+		}
+	}
+	return nil
+}
+
+func validateOrderQuery(q broker.OrderQuery) (symbolFilter broker.Symbol, refSymbol broker.Symbol, err error) {
+	if rErr := validateTimeRange(q.From, q.To); rErr != nil {
+		return "", "", rErr
 	}
 	if q.Symbol != "" {
 		_, canonical, ok := parseSymbol(q.Symbol)
@@ -305,83 +411,114 @@ func validateOrderQuery(q broker.OrderQuery) (symbolFilter broker.Symbol, refSym
 	return symbolFilter, refSymbol, nil
 }
 
+func validateTradeQuery(q broker.TradeQuery) (symbolFilter broker.Symbol, refSymbol broker.Symbol, err error) {
+	if rErr := validateTimeRange(q.From, q.To); rErr != nil {
+		return "", "", rErr
+	}
+	if q.Symbol != "" {
+		_, canonical, ok := parseSymbol(q.Symbol)
+		if !ok {
+			return "", "", &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "invalid Symbol filter"}
+		}
+		symbolFilter = canonical
+	}
+	if q.Ref != nil {
+		if strings.TrimSpace(q.Ref.ID) == "" {
+			return "", "", &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "Ref.ID required"}
+		}
+		if q.Ref.Symbol != "" {
+			_, canonical, ok := parseSymbol(q.Ref.Symbol)
+			if !ok {
+				return "", "", &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "invalid Ref.Symbol"}
+			}
+			refSymbol = canonical
+		}
+	}
+	return symbolFilter, refSymbol, nil
+}
+
+func normalizeLimit(limit int) int {
+	if limit <= 0 {
+		return 100
+	}
+	if limit > 1000 {
+		return 1000
+	}
+	return limit
+}
+
+func beijingTimeParts(t time.Time) (string, string) {
+	bt := t.In(beijingLocation)
+	return bt.Format("20060102"), bt.Format("150405")
+}
+
+func orderInRange(orderTime, from, to time.Time) bool {
+	date, clock := beijingTimeParts(orderTime)
+	stamp := date + clock
+	fromDate, fromClock := beijingTimeParts(from)
+	start := fromDate + fromClock
+	toBT := to.In(beijingLocation)
+	end := toBT.Format("20060102") + toBT.Format("150405")
+	if toBT.Hour() == 0 && toBT.Minute() == 0 && toBT.Second() == 0 && toBT.Nanosecond() == 0 {
+		end = toBT.Format("20060102") + "235959"
+	}
+	return stamp >= start && stamp <= end
+}
+
 func mapOrder(o Order) (broker.RemoteOrder, bool) {
 	sym, ok := mapSecCode(string(o.SecCode))
 	if !ok {
 		return broker.RemoteOrder{}, false
 	}
-	var side broker.Side
-	switch int64(o.Drt) {
-	case 1:
-		side = broker.SideBuy
-	case 2:
+	side := broker.SideBuy
+	if int64(o.Drt) == 2 {
 		side = broker.SideSell
-	default:
-		return broker.RemoteOrder{}, false
 	}
 	rawStatus := int64(o.Status)
-	count := int64(o.Count)
-	filled := int64(o.TradeCount)
-	if filled > count {
-		return broker.RemoteOrder{}, false
-	}
 	var status broker.OrderStatus
 	switch rawStatus {
-	case 1, 2:
-		status = broker.StatusSubmitted
-	case 6:
-		if filled == 0 {
-			status = broker.StatusSubmitted
-		} else {
-			status = broker.StatusPartiallyFilled
-		}
-	case 3, 5:
-		if filled == 0 {
-			status = broker.StatusSubmitted
-		} else {
-			status = broker.StatusPartiallyFilled
-		}
+	case 3, 5, 6:
+		status = broker.StatusPartiallyFilled
 	case 4:
-		if filled < count {
-			return broker.RemoteOrder{}, false
-		}
 		status = broker.StatusFilled
 	case 7, 8:
 		status = broker.StatusCanceled
 	case 9:
 		status = broker.StatusRejected
-	case 10:
-		switch {
-		case filled == count:
-			status = broker.StatusFilled
-		case filled > 0:
-			status = broker.StatusPartiallyFilled
-		default:
-			status = broker.StatusSubmitted
-		}
 	default:
-		status = broker.StatusUnknown
+		status = broker.StatusSubmitted
+	}
+	count := int64(o.Count)
+	if count < 0 {
+		count = 0
+	}
+	filled := int64(o.TradeCount)
+	if filled < 0 {
+		filled = 0
 	}
 	reason := ""
 	if status == broker.StatusRejected {
 		reason = "废单"
 	}
-	var avg *broker.PriceCents
-	if filled > 0 && int64(o.TradePrice) > 0 && o.AvgPriceCents != nil {
-		v := *o.AvgPriceCents
-		avg = &v
-	}
 	var limit *broker.PriceCents
-	if int64(o.Price) < 0 {
-		return broker.RemoteOrder{}, false
-	}
-	if int64(o.Price) > 0 {
-		cents, err := scaledPriceToCents(int64(o.Price), int64(o.PriceDec))
-		if err != nil || cents <= 0 {
-			return broker.RemoteOrder{}, false
+	if price := int64(o.Price); price > 0 {
+		if cents, err := scaledPriceToCents(price, int64(o.PriceDec)); err == nil && cents > 0 {
+			v := broker.PriceCents(cents)
+			limit = &v
 		}
-		v := broker.PriceCents(cents)
-		limit = &v
+	}
+	var avg *broker.PriceCents
+	if filled > 0 {
+		effective := int64(o.TradePrice)
+		if effective <= 0 {
+			effective = int64(o.Price)
+		}
+		if effective > 0 {
+			if cents, err := scaledPriceToCents(effective, int64(o.PriceDec)); err == nil && cents > 0 {
+				v := broker.PriceCents(cents)
+				avg = &v
+			}
+		}
 	}
 	return broker.RemoteOrder{
 		Ref:             broker.OrderRef{ID: strings.TrimSpace(string(o.ID)), Symbol: sym},
@@ -392,7 +529,7 @@ func mapOrder(o Order) (broker.RemoteOrder, bool) {
 		LimitPriceCents: limit,
 		AvgPriceCents:   avg,
 		Status:          status,
-		RawStatus:       strconv.FormatInt(rawStatus, 10),
+		RawStatus:       mxStatusLabel(rawStatus),
 		RejectReason:    reason,
 		OrderTime:       time.Unix(int64(o.Time), 0).In(beijingLocation),
 	}, true
@@ -406,24 +543,9 @@ func (a *Adapter) Orders(ctx context.Context, q broker.OrderQuery) (broker.Order
 	if a.apiKey == "" {
 		return broker.OrderList{Complete: false}, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: errMissingKey.Error()}
 	}
-	env, err := post[OrdersData](a.client, ctx, "orders", a.apiKey, ordersPayload, false)
+	data, err := a.ordersData(ctx)
 	if err != nil {
 		return broker.OrderList{Complete: false}, err
-	}
-	if !env.success() {
-		return broker.OrderList{Complete: false}, &broker.BrokerError{
-			Kind:       broker.ErrBrokerAPI,
-			MaybeSent:  false,
-			RawSummary: sanitizeRaw(envelopeSummary(env.codeValue(), env.message()), a.apiKey),
-		}
-	}
-	data, decErr := env.decodeData()
-	if decErr != nil {
-		return broker.OrderList{Complete: false}, &broker.BrokerError{
-			Kind:       broker.ErrDecode,
-			MaybeSent:  false,
-			RawSummary: sanitizeRaw("decode orders: "+decErr.Error(), a.apiKey),
-		}
 	}
 	complete := data.InvalidRows == 0
 	today := a.client.clock.Now().In(beijingLocation).Format("2006-01-02")
@@ -434,10 +556,12 @@ func (a *Adapter) Orders(ctx context.Context, q broker.OrderQuery) (broker.Order
 			complete = false
 			continue
 		}
-		if q.From == nil && q.To == nil {
-			if ro.OrderTime.In(beijingLocation).Format("2006-01-02") != today {
+		if q.From != nil && q.To != nil {
+			if !orderInRange(ro.OrderTime, *q.From, *q.To) {
 				continue
 			}
+		} else if ro.OrderTime.In(beijingLocation).Format("2006-01-02") != today {
+			continue
 		}
 		if symbolFilter != "" && ro.Symbol != symbolFilter {
 			continue
@@ -461,13 +585,7 @@ func (a *Adapter) Orders(ctx context.Context, q broker.OrderQuery) (broker.Order
 		}
 		return items[i].Ref.ID < items[j].Ref.ID
 	})
-	limit := q.Limit
-	if limit <= 0 {
-		limit = 100
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
+	limit := normalizeLimit(q.Limit)
 	if len(items) > limit {
 		items = items[:limit]
 		complete = false
@@ -476,7 +594,71 @@ func (a *Adapter) Orders(ctx context.Context, q broker.OrderQuery) (broker.Order
 }
 
 func (a *Adapter) Trades(ctx context.Context, q broker.TradeQuery) (broker.TradeList, error) {
-	return broker.TradeList{Complete: false}, &broker.BrokerError{Kind: broker.ErrUnsupported, MaybeSent: false, RawSummary: "trades unsupported"}
+	symbolFilter, refSymbol, qErr := validateTradeQuery(q)
+	if qErr != nil {
+		return broker.TradeList{Complete: false}, qErr
+	}
+	if a.apiKey == "" {
+		return broker.TradeList{Complete: false}, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: errMissingKey.Error()}
+	}
+	data, err := a.ordersData(ctx)
+	if err != nil {
+		return broker.TradeList{Complete: false}, err
+	}
+	complete := data.InvalidRows == 0
+	hasRange := q.From != nil && q.To != nil
+	items := make([]broker.RemoteFill, 0, len(data.Orders))
+	for _, o := range data.Orders {
+		filled := int64(o.TradeCount)
+		if filled <= 0 {
+			continue
+		}
+		sym, ok := mapSecCode(string(o.SecCode))
+		if !ok {
+			complete = false
+			continue
+		}
+		id := strings.TrimSpace(string(o.ID))
+		effective := int64(o.TradePrice)
+		if effective <= 0 {
+			effective = int64(o.Price)
+		}
+		if effective <= 0 {
+			continue
+		}
+		priceCents, convErr := scaledPriceToCents(effective, int64(o.PriceDec))
+		if convErr != nil || priceCents <= 0 {
+			continue
+		}
+		tradedAt := time.Unix(int64(o.Time), 0).In(beijingLocation)
+		if hasRange && !orderInRange(tradedAt, *q.From, *q.To) {
+			continue
+		}
+		if symbolFilter != "" && sym != symbolFilter {
+			continue
+		}
+		if q.Ref != nil {
+			if id != strings.TrimSpace(q.Ref.ID) {
+				continue
+			}
+			if refSymbol != "" && sym != refSymbol {
+				continue
+			}
+		}
+		items = append(items, broker.RemoteFill{
+			Ref:        broker.OrderRef{ID: id, Symbol: sym},
+			TradeID:    fmt.Sprintf("%s-%d", id, filled),
+			PriceCents: broker.PriceCents(priceCents),
+			Qty:        broker.Qty(filled),
+			TradedAt:   tradedAt,
+		})
+	}
+	limit := normalizeLimit(q.Limit)
+	if len(items) > limit {
+		items = items[:limit]
+		complete = false
+	}
+	return broker.TradeList{Items: items, Complete: complete}, nil
 }
 
 type tradePayload struct {
@@ -527,21 +709,22 @@ func (a *Adapter) Submit(ctx context.Context, req broker.OrderRequest) (broker.S
 	if marshalErr != nil {
 		return broker.SubmitResult{}, &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: sanitizeRaw("encode trade: "+marshalErr.Error(), a.apiKey)}
 	}
+	a.invalidateQuoteCache()
 	env, err := post[TradeData](a.client, ctx, "trade", a.apiKey, payload, true)
 	if err != nil {
 		return broker.SubmitResult{}, err
 	}
+	a.invalidateQuoteCache()
 	if !env.success() {
 		msg := env.message()
-		reason := sanitizeRaw(msg, a.apiKey)
-		summary := sanitizeRaw(envelopeSummary(env.codeValue(), msg), a.apiKey)
+		reason := strings.TrimSpace(msg)
 		if reason == "" {
-			reason = summary
+			reason = "妙想下单失败"
 		}
 		return broker.SubmitResult{
 			Outcome:      broker.SubmitRejected,
-			RejectReason: reason,
-			RawSummary:   summary,
+			RejectReason: sanitizeRaw(reason, a.apiKey),
+			RawSummary:   sanitizeRaw(envelopeSummary(env.codeValue(), msg), a.apiKey),
 		}, nil
 	}
 	data, decErr := env.decodeData()
@@ -553,13 +736,6 @@ func (a *Adapter) Submit(ctx context.Context, req broker.OrderRequest) (broker.S
 		}
 	}
 	id := strings.TrimSpace(data.ID)
-	if id == "" {
-		return broker.SubmitResult{}, &broker.BrokerError{
-			Kind:       broker.ErrDecode,
-			MaybeSent:  true,
-			RawSummary: "trade response missing order id",
-		}
-	}
 	return broker.SubmitResult{
 		Outcome: broker.SubmitAccepted,
 		Ref:     broker.OrderRef{ID: id, Symbol: canonical},
@@ -572,56 +748,62 @@ type cancelPayload struct {
 	StockCode string `json:"stockCode"`
 }
 
+func (a *Adapter) resolveCancelCode(ctx context.Context, orderID string, ref broker.OrderRef) (string, *broker.BrokerError) {
+	if ref.Symbol != "" {
+		code, _, ok := parseSymbol(ref.Symbol)
+		if !ok {
+			return "", &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "invalid Ref.Symbol"}
+		}
+		return code, nil
+	}
+	if code := strings.TrimSpace(a.orderCodes[orderID]); code != "" {
+		return code, nil
+	}
+	if _, err := a.ordersData(ctx); err != nil {
+		return "", err
+	}
+	code := strings.TrimSpace(a.orderCodes[orderID])
+	if code == "" {
+		return "", &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "妙想委托不存在，无法确定证券代码"}
+	}
+	return code, nil
+}
+
 func (a *Adapter) Cancel(ctx context.Context, ref broker.OrderRef) (broker.CancelResult, error) {
 	orderID := strings.TrimSpace(ref.ID)
 	if orderID == "" {
 		return broker.CancelResult{}, &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "Ref.ID required"}
 	}
-	stockCode, _, ok := parseSymbol(ref.Symbol)
-	if !ok {
-		return broker.CancelResult{}, &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "invalid Ref.Symbol"}
-	}
 	if a.apiKey == "" {
 		return broker.CancelResult{}, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: errMissingKey.Error()}
+	}
+	stockCode, resErr := a.resolveCancelCode(ctx, orderID, ref)
+	if resErr != nil {
+		return broker.CancelResult{}, resErr
 	}
 	payload, marshalErr := json.Marshal(cancelPayload{Type: "order", OrderID: orderID, StockCode: stockCode})
 	if marshalErr != nil {
 		return broker.CancelResult{}, &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: sanitizeRaw("encode cancel: "+marshalErr.Error(), a.apiKey)}
 	}
+	a.invalidateQuoteCache()
 	env, err := post[CancelData](a.client, ctx, "cancel", a.apiKey, payload, true)
 	if err != nil {
 		return broker.CancelResult{}, err
 	}
 	if !env.success() {
-		msg := env.message()
-		rmsg := ""
-		if len(env.Data) > 0 && !strings.EqualFold(strings.TrimSpace(string(env.Data)), "null") {
-			var cd CancelData
-			if decErr := json.Unmarshal(env.Data, &cd); decErr == nil {
-				rmsg = string(cd.Rmsg)
-			}
+		var cd CancelData
+		if len(env.Data) > 0 {
+			_ = json.Unmarshal(env.Data, &cd)
 		}
-		rawReason := strings.TrimSpace(rmsg)
+		rawReason := strings.TrimSpace(string(cd.Rmsg))
 		if rawReason == "" {
-			rawReason = strings.TrimSpace(msg)
-		}
-		summary := sanitizeRaw(envelopeSummary(env.codeValue(), msg), a.apiKey)
-		reason := sanitizeRaw(rawReason, a.apiKey)
-		if reason == "" {
-			reason = summary
+			rawReason = env.message()
 		}
 		return broker.CancelResult{
 			Outcome:      broker.CancelRejected,
-			RejectReason: reason,
-			RawSummary:   summary,
+			RejectReason: sanitizeRaw(rawReason, a.apiKey),
+			RawSummary:   sanitizeRaw(envelopeSummary(env.codeValue(), env.message()), a.apiKey),
 		}, nil
-	}
-	if _, decErr := env.decodeData(); decErr != nil {
-		return broker.CancelResult{}, &broker.BrokerError{
-			Kind:       broker.ErrDecode,
-			MaybeSent:  true,
-			RawSummary: sanitizeRaw("decode cancel response: "+decErr.Error(), a.apiKey),
-		}
 	}
 	return broker.CancelResult{Outcome: broker.CancelSubmitted}, nil
 }

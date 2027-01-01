@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -68,65 +69,22 @@ func (d *DecLike) UnmarshalJSON(b []byte) error {
 	return fmt.Errorf("invalid decimal %s", string(b))
 }
 
-// Cents converts the exact decimal to integer cents. Values with sub-cent precision fail.
+// Cents converts a money amount to cents using half-up rounding, matching the
+// Rust adapter's money_cents helper.
 func (d DecLike) Cents() (int64, error) {
 	s := strings.TrimSpace(string(d))
 	if s == "" {
 		return 0, errors.New("missing decimal")
 	}
-	neg := false
-	if s[0] == '-' || s[0] == '+' {
-		neg = s[0] == '-'
-		s = s[1:]
-	}
-	if s == "" {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0, errors.New("invalid decimal")
 	}
-	if strings.ContainsAny(s, "eE") {
-		return 0, errors.New("unsupported decimal exponent")
-	}
-	parts := strings.Split(s, ".")
-	if len(parts) > 2 || parts[0] == "" {
-		return 0, errors.New("invalid decimal")
-	}
-	whole := parts[0]
-	for _, r := range whole {
-		if r < '0' || r > '9' {
-			return 0, errors.New("invalid decimal")
-		}
-	}
-	frac := ""
-	if len(parts) == 2 {
-		frac = parts[1]
-	}
-	for _, r := range frac {
-		if r < '0' || r > '9' {
-			return 0, errors.New("invalid decimal")
-		}
-	}
-	if len(frac) > 2 {
-		for _, r := range frac[2:] {
-			if r != '0' {
-				return 0, errors.New("sub-cent decimal")
-			}
-		}
-		frac = frac[:2]
-	}
-	for len(frac) < 2 {
-		frac += "0"
-	}
-	digits := strings.TrimLeft(whole+frac, "0")
-	if digits == "" {
-		return 0, nil
-	}
-	if neg {
-		digits = "-" + digits
-	}
-	v, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil {
+	cents := math.Round(v * 100)
+	if math.IsNaN(cents) || math.IsInf(cents, 0) || cents >= 9223372036854775808.0 || cents < -9223372036854775808.0 {
 		return 0, errors.New("decimal overflow")
 	}
-	return v, nil
+	return int64(cents), nil
 }
 
 // StringLike accepts a JSON string or number.
@@ -156,23 +114,80 @@ func (s *StringLike) UnmarshalJSON(b []byte) error {
 	return fmt.Errorf("invalid string-like value %s", string(b))
 }
 
+// CodeLike matches serde_json's code handling: strings and numbers are
+// stringified; any other shape (including null/missing) becomes empty and is
+// treated as a non-success reply.
+type CodeLike string
+
+func (c *CodeLike) UnmarshalJSON(b []byte) error {
+	t := bytes.TrimSpace(b)
+	if len(t) == 0 {
+		*c = ""
+		return nil
+	}
+	if t[0] == '"' {
+		var s string
+		if err := json.Unmarshal(t, &s); err != nil {
+			*c = ""
+			return nil
+		}
+		*c = CodeLike(s)
+		return nil
+	}
+	if t[0] == '-' || (t[0] >= '0' && t[0] <= '9') {
+		*c = CodeLike(string(t))
+		return nil
+	}
+	*c = ""
+	return nil
+}
+
+func (c CodeLike) success() bool { return c == "200" || c == "0" }
+
+// MessageLike matches serde_json's message handling: string values are
+// unescaped, other non-null JSON values become their compact serialization,
+// and missing/null becomes empty.
+type MessageLike string
+
+func (m *MessageLike) UnmarshalJSON(b []byte) error {
+	t := bytes.TrimSpace(b)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		*m = ""
+		return nil
+	}
+	if t[0] == '"' {
+		var s string
+		if err := json.Unmarshal(t, &s); err == nil {
+			*m = MessageLike(s)
+			return nil
+		}
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, t); err == nil {
+		*m = MessageLike(compact.String())
+	} else {
+		*m = MessageLike(string(t))
+	}
+	return nil
+}
+
 // Envelope is the common {code,message,data} response wrapper.
 // Data stays raw here so business failures do not require decoding a success payload.
 type Envelope[T any] struct {
-	Code    *IntLike        `json:"code"`
-	Message StringLike      `json:"message"`
+	Code    CodeLike        `json:"code"`
+	Message MessageLike     `json:"message"`
 	Data    json.RawMessage `json:"data"`
 }
 
 func (e *Envelope[T]) success() bool {
-	return e != nil && e.Code != nil && (int64(*e.Code) == 200 || int64(*e.Code) == 0)
+	return e != nil && e.Code.success()
 }
 
-func (e *Envelope[T]) codeValue() int64 {
-	if e == nil || e.Code == nil {
-		return 0
+func (e *Envelope[T]) codeValue() string {
+	if e == nil {
+		return ""
 	}
-	return int64(*e.Code)
+	return string(e.Code)
 }
 
 func (e *Envelope[T]) message() string {
@@ -183,18 +198,63 @@ func (e *Envelope[T]) message() string {
 }
 
 func (e *Envelope[T]) decodeData() (*T, error) {
-	if e == nil || len(e.Data) == 0 {
-		return nil, errors.New("missing data")
+	var v T
+	if e == nil {
+		return &v, nil
 	}
 	trimmed := bytes.TrimSpace(e.Data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, errors.New("null data")
+		return &v, nil
 	}
-	var v T
 	if err := json.Unmarshal(trimmed, &v); err != nil {
 		return nil, err
 	}
 	return &v, nil
+}
+
+func rawStringValue(raw json.RawMessage) (string, bool) {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || t[0] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(t, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func rawIntValue(raw json.RawMessage) (int64, bool) {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 {
+		return 0, false
+	}
+	if t[0] == '"' {
+		s, ok := rawStringValue(t)
+		if !ok {
+			return 0, false
+		}
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	if t[0] == '-' || (t[0] >= '0' && t[0] <= '9') {
+		v, err := strconv.ParseInt(string(t), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	return 0, false
+}
+
+func rawIntDefault(raw json.RawMessage, def int64) int64 {
+	if v, ok := rawIntValue(raw); ok {
+		return v
+	}
+	return def
 }
 
 type PositionsData struct {
@@ -202,10 +262,78 @@ type PositionsData struct {
 	PosList      []Position `json:"posList"`
 }
 
+func (d *PositionsData) UnmarshalJSON(b []byte) error {
+	*d = PositionsData{}
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var w struct {
+		AvailBalance json.RawMessage `json:"availBalance"`
+		PosList      json.RawMessage `json:"posList"`
+	}
+	if err := json.Unmarshal(trimmed, &w); err != nil {
+		return nil
+	}
+	at := bytes.TrimSpace(w.AvailBalance)
+	if len(at) > 0 && !bytes.Equal(at, []byte("null")) {
+		if at[0] == '"' {
+			if s, ok := rawStringValue(at); ok {
+				d.AvailBalance = DecLike(s)
+			}
+		} else if at[0] == '-' || (at[0] >= '0' && at[0] <= '9') {
+			d.AvailBalance = DecLike(string(at))
+		}
+	}
+	pt := bytes.TrimSpace(w.PosList)
+	if len(pt) > 0 && pt[0] == '[' {
+		var rows []json.RawMessage
+		if err := json.Unmarshal(pt, &rows); err == nil {
+			d.PosList = make([]Position, 0, len(rows))
+			for _, raw := range rows {
+				var p Position
+				if err := json.Unmarshal(raw, &p); err == nil {
+					d.PosList = append(d.PosList, p)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 type Position struct {
 	SecCode    StringLike `json:"secCode"`
 	Count      *IntLike   `json:"count"`
 	AvailCount *IntLike   `json:"availCount"`
+}
+
+func (p *Position) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("position is not an object")
+	}
+	var w struct {
+		SecCode    json.RawMessage `json:"secCode"`
+		Count      json.RawMessage `json:"count"`
+		AvailCount json.RawMessage `json:"availCount"`
+	}
+	if err := json.Unmarshal(trimmed, &w); err != nil {
+		return err
+	}
+	code, ok := rawStringValue(w.SecCode)
+	if !ok {
+		return errors.New("missing secCode")
+	}
+	*p = Position{SecCode: StringLike(code)}
+	if v, ok := rawIntValue(w.Count); ok {
+		x := IntLike(v)
+		p.Count = &x
+	}
+	if v, ok := rawIntValue(w.AvailCount); ok {
+		x := IntLike(v)
+		p.AvailCount = &x
+	}
+	return nil
 }
 
 type Order struct {
@@ -222,112 +350,116 @@ type Order struct {
 	AvgPriceCents *broker.PriceCents
 }
 
-type orderWire struct {
-	ID         *StringLike `json:"id"`
-	SecCode    *StringLike `json:"secCode"`
-	Status     *IntLike    `json:"status"`
-	Drt        *IntLike    `json:"drt"`
-	PriceDec   *IntLike    `json:"priceDec"`
-	Price      *IntLike    `json:"price"`
-	Count      *IntLike    `json:"count"`
-	TradeCount *IntLike    `json:"tradeCount"`
-	TradePrice *IntLike    `json:"tradePrice"`
-	Time       *IntLike    `json:"time"`
+func (o *Order) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("order is not an object")
+	}
+	var w struct {
+		ID         json.RawMessage `json:"id"`
+		SecCode    json.RawMessage `json:"secCode"`
+		Status     json.RawMessage `json:"status"`
+		Drt        json.RawMessage `json:"drt"`
+		PriceDec   json.RawMessage `json:"priceDec"`
+		Price      json.RawMessage `json:"price"`
+		Count      json.RawMessage `json:"count"`
+		TradeCount json.RawMessage `json:"tradeCount"`
+		TradePrice json.RawMessage `json:"tradePrice"`
+		Time       json.RawMessage `json:"time"`
+	}
+	if err := json.Unmarshal(trimmed, &w); err != nil {
+		return err
+	}
+	id, ok := rawStringValue(w.ID)
+	if !ok {
+		return errors.New("missing order id")
+	}
+	code, ok := rawStringValue(w.SecCode)
+	if !ok {
+		return errors.New("missing secCode")
+	}
+	status := rawIntDefault(w.Status, 0)
+	drt := rawIntDefault(w.Drt, 0)
+	priceDec := rawIntDefault(w.PriceDec, 2)
+	if priceDec < 0 {
+		priceDec = 0
+	} else if priceDec > math.MaxUint32 {
+		priceDec = 2
+	}
+	price := rawIntDefault(w.Price, 0)
+	count := rawIntDefault(w.Count, 0)
+	tradeCount := rawIntDefault(w.TradeCount, 0)
+	tradePrice := rawIntDefault(w.TradePrice, 0)
+	ts := rawIntDefault(w.Time, 0)
+	*o = Order{
+		ID:         StringLike(strings.TrimSpace(id)),
+		SecCode:    StringLike(strings.TrimSpace(code)),
+		Status:     IntLike(status),
+		Drt:        IntLike(drt),
+		PriceDec:   IntLike(priceDec),
+		Price:      IntLike(price),
+		Count:      IntLike(count),
+		TradeCount: IntLike(tradeCount),
+		TradePrice: IntLike(tradePrice),
+		Time:       IntLike(ts),
+	}
+	if filled := tradeCount; filled > 0 {
+		effective := tradePrice
+		if effective <= 0 {
+			effective = price
+		}
+		if effective > 0 {
+			if cents, err := scaledPriceToCents(effective, priceDec); err == nil && cents > 0 {
+				v := broker.PriceCents(cents)
+				o.AvgPriceCents = &v
+			}
+		}
+	}
+	return nil
 }
 
 func scaledPriceToCents(value, priceDec int64) (int64, error) {
-	if priceDec < 0 || priceDec > 3 {
+	if priceDec < 0 {
 		return 0, errors.New("priceDec out of range")
 	}
-	switch priceDec {
-	case 0:
-		if value > (1<<63-1)/100 || value < -(1<<63-1)/100 {
+	if priceDec <= 2 {
+		mult := int64(1)
+		for i := int64(0); i < 2-priceDec; i++ {
+			mult *= 10
+		}
+		if value > math.MaxInt64/mult || value < math.MinInt64/mult {
 			return 0, errors.New("price overflow")
 		}
-		return value * 100, nil
-	case 1:
-		if value > (1<<63-1)/10 || value < -(1<<63-1)/10 {
-			return 0, errors.New("price overflow")
-		}
-		return value * 10, nil
-	case 2:
-		return value, nil
-	default: // 3: value is in 0.001 yuan units; only exact cents are accepted.
-		if value%10 != 0 {
-			return 0, errors.New("sub-cent price")
-		}
-		return value / 10, nil
+		return value * mult, nil
 	}
-}
-
-func (o *Order) UnmarshalJSON(b []byte) error {
-	var w orderWire
-	if err := json.Unmarshal(b, &w); err != nil {
-		return err
+	exp := priceDec - 2
+	if exp >= 20 {
+		return 0, nil
 	}
-	if w.ID == nil || strings.TrimSpace(string(*w.ID)) == "" ||
-		w.SecCode == nil || w.Status == nil || w.Drt == nil || w.PriceDec == nil ||
-		w.Price == nil || w.Count == nil || w.TradeCount == nil || w.Time == nil {
-		return errors.New("missing required order field")
+	var divisor uint64 = 1
+	for i := int64(0); i < exp; i++ {
+		divisor *= 10
 	}
-	if _, ok := mapSecCode(string(*w.SecCode)); !ok {
-		return errors.New("invalid secCode")
+	neg := value < 0
+	var abs uint64
+	if neg {
+		abs = uint64(-(value + 1)) + 1
+	} else {
+		abs = uint64(value)
 	}
-	if int64(*w.Drt) != 1 && int64(*w.Drt) != 2 {
-		return errors.New("invalid drt")
+	q := abs / divisor
+	rem := abs % divisor
+	if rem >= divisor/2 {
+		q++
 	}
-	priceDec := int64(*w.PriceDec)
-	if priceDec < 0 || priceDec > 3 {
-		return errors.New("invalid priceDec")
+	if q > uint64(math.MaxInt64) {
+		return 0, errors.New("price overflow")
 	}
-	price := int64(*w.Price)
-	if price < 0 {
-		return errors.New("negative price")
+	out := int64(q)
+	if neg {
+		out = -out
 	}
-	if price > 0 {
-		if _, err := scaledPriceToCents(price, priceDec); err != nil {
-			return err
-		}
-	}
-	count := int64(*w.Count)
-	filled := int64(*w.TradeCount)
-	if count < 0 || filled < 0 || filled > count {
-		return errors.New("invalid quantity")
-	}
-	status := int64(*w.Status)
-	if status == 4 && filled < count {
-		return errors.New("filled status with insufficient tradeCount")
-	}
-	tradePrice := int64(0)
-	if w.TradePrice != nil {
-		tradePrice = int64(*w.TradePrice)
-		if tradePrice < 0 {
-			return errors.New("negative tradePrice")
-		}
-	}
-	var avg *broker.PriceCents
-	if filled > 0 && tradePrice > 0 {
-		cents, err := scaledPriceToCents(tradePrice, priceDec)
-		if err != nil {
-			return err
-		}
-		v := broker.PriceCents(cents)
-		avg = &v
-	}
-	*o = Order{
-		ID:            *w.ID,
-		SecCode:       *w.SecCode,
-		Status:        *w.Status,
-		Drt:           *w.Drt,
-		PriceDec:      *w.PriceDec,
-		Price:         *w.Price,
-		Count:         *w.Count,
-		TradeCount:    *w.TradeCount,
-		TradePrice:    IntLike(tradePrice),
-		Time:          *w.Time,
-		AvgPriceCents: avg,
-	}
-	return nil
+	return out, nil
 }
 
 type OrdersData struct {
@@ -336,22 +468,26 @@ type OrdersData struct {
 }
 
 func (d *OrdersData) UnmarshalJSON(b []byte) error {
-	var aux struct {
+	*d = OrdersData{Orders: []Order{}}
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var w struct {
 		Orders json.RawMessage `json:"orders"`
 	}
-	if err := json.Unmarshal(b, &aux); err != nil {
-		return err
+	if err := json.Unmarshal(trimmed, &w); err != nil {
+		return nil
 	}
-	trimmed := bytes.TrimSpace(aux.Orders)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return errors.New("missing orders")
+	t := bytes.TrimSpace(w.Orders)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return nil
 	}
 	var rows []json.RawMessage
-	if err := json.Unmarshal(trimmed, &rows); err != nil {
-		return err
+	if err := json.Unmarshal(t, &rows); err != nil {
+		return nil
 	}
 	d.Orders = make([]Order, 0, len(rows))
-	d.InvalidRows = 0
 	for _, raw := range rows {
 		var o Order
 		if err := json.Unmarshal(raw, &o); err != nil {
@@ -369,44 +505,50 @@ type TradeData struct {
 }
 
 func (t *TradeData) UnmarshalJSON(b []byte) error {
+	*t = TradeData{}
 	trimmed := bytes.TrimSpace(b)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return errors.New("missing trade data")
-	}
-	switch {
-	case trimmed[0] == '"' || trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9'):
-		var s StringLike
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
-		}
-		t.ID = string(s)
 		return nil
-	case trimmed[0] == '{':
-		var w struct {
-			OrderID      *StringLike `json:"orderID"`
-			OrderIDCamel *StringLike `json:"orderId"`
-			ID           *StringLike `json:"id"`
-			Result       *struct {
-				OrderID *StringLike `json:"orderID"`
-			} `json:"result"`
-		}
-		if err := json.Unmarshal(trimmed, &w); err != nil {
-			return err
-		}
-		candidates := []*StringLike{w.OrderID, w.OrderIDCamel, w.ID}
-		if w.Result != nil {
-			candidates = append(candidates, w.Result.OrderID)
-		}
-		for _, c := range candidates {
-			if c != nil && strings.TrimSpace(string(*c)) != "" {
-				t.ID = string(*c)
-				return nil
-			}
+	}
+	if trimmed[0] == '"' {
+		if s, ok := rawStringValue(trimmed); ok && s != "" {
+			t.ID = s
 		}
 		return nil
-	default:
-		return fmt.Errorf("unsupported trade data form")
 	}
+	if trimmed[0] != '{' {
+		return nil
+	}
+	var w struct {
+		OrderID      json.RawMessage `json:"orderID"`
+		OrderIDCamel json.RawMessage `json:"orderId"`
+		ID           json.RawMessage `json:"id"`
+		Result       json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(trimmed, &w); err != nil {
+		return nil
+	}
+	keys := []json.RawMessage{w.OrderID, w.OrderIDCamel, w.ID}
+	rt := bytes.TrimSpace(w.Result)
+	if len(rt) > 0 && rt[0] == '{' {
+		var rw struct {
+			OrderID json.RawMessage `json:"orderID"`
+		}
+		if err := json.Unmarshal(rt, &rw); err == nil && len(bytes.TrimSpace(rw.OrderID)) > 0 {
+			keys = append(keys, rw.OrderID)
+		}
+	}
+	for _, raw := range keys {
+		kt := bytes.TrimSpace(raw)
+		if len(kt) == 0 {
+			continue
+		}
+		if s, ok := rawStringValue(kt); ok {
+			t.ID = s
+		}
+		return nil
+	}
+	return nil
 }
 
 type CancelData struct {
@@ -414,27 +556,46 @@ type CancelData struct {
 }
 
 func (d *CancelData) UnmarshalJSON(b []byte) error {
+	*d = CancelData{}
 	trimmed := bytes.TrimSpace(b)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		d.Rmsg = ""
-		return nil
-	}
-	if trimmed[0] == '"' {
-		var s StringLike
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
-		}
-		d.Rmsg = s
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil
 	}
 	var w struct {
-		Rmsg *StringLike `json:"rmsg"`
+		Rmsg json.RawMessage `json:"rmsg"`
 	}
 	if err := json.Unmarshal(trimmed, &w); err != nil {
-		return err
+		return nil
 	}
-	if w.Rmsg != nil {
-		d.Rmsg = *w.Rmsg
+	if s, ok := rawStringValue(w.Rmsg); ok {
+		d.Rmsg = StringLike(s)
 	}
 	return nil
+}
+
+func mxStatusLabel(status int64) string {
+	switch status {
+	case 1:
+		return "未报"
+	case 2:
+		return "已报"
+	case 3:
+		return "部成"
+	case 4:
+		return "已成"
+	case 5:
+		return "部成待撤"
+	case 6:
+		return "已报待撤"
+	case 7:
+		return "部撤"
+	case 8:
+		return "已撤"
+	case 9:
+		return "废单"
+	case 10:
+		return "撤单失败"
+	default:
+		return "未知"
+	}
 }
