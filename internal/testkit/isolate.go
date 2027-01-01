@@ -286,6 +286,9 @@ func testDSN(t *testing.T) string {
 	if base == "" {
 		return ""
 	}
+	if os.Getenv("PACTUM_TEST_ISOLATED") == "1" {
+		return base
+	}
 	if os.Getenv("PACTUM_TEST_ADMIN_DSN") == "" {
 		return base
 	}
@@ -295,6 +298,7 @@ func testDSN(t *testing.T) string {
 		isoDSN, isoErr = isolatedTestDSN(ctx, base)
 		if isoErr == nil {
 			_ = os.Setenv("PACTUM_TEST_MYSQL_DSN", isoDSN)
+			_ = os.Setenv("PACTUM_TEST_ISOLATED", "1")
 		}
 	})
 	if isoErr != nil {
