@@ -21,6 +21,7 @@ import (
 	"github.com/zsmatrix62/rs-pactum/internal/config"
 	"github.com/zsmatrix62/rs-pactum/internal/contract"
 	"github.com/zsmatrix62/rs-pactum/internal/engine"
+	"github.com/zsmatrix62/rs-pactum/internal/portfolio"
 	"github.com/zsmatrix62/rs-pactum/internal/store"
 )
 
@@ -42,6 +43,10 @@ var routes = []routeSpec{
 	{name: "readyz", segments: []string{"readyz"}, methods: map[string]bool{"GET": true}},
 	{name: "account_create", segments: []string{"v1", "accounts"}, methods: map[string]bool{"POST": true}, needsJSON: true},
 	{name: "account_get", segments: []string{"v1", "accounts", "{account_key}"}, methods: map[string]bool{"GET": true}},
+	{name: "account_snapshot", segments: []string{"v1", "accounts", "{account_key}", "snapshot"}, methods: map[string]bool{"GET": true}},
+	{name: "account_orders", segments: []string{"v1", "accounts", "{account_key}", "orders"}, methods: map[string]bool{"GET": true}},
+	{name: "account_trades", segments: []string{"v1", "accounts", "{account_key}", "trades"}, methods: map[string]bool{"GET": true}},
+	{name: "account_stats", segments: []string{"v1", "accounts", "{account_key}", "stats"}, methods: map[string]bool{"GET": true}},
 	{name: "contract_create", segments: []string{"v1", "contracts"}, methods: map[string]bool{"POST": true}, needsJSON: true},
 	{name: "contract_list", segments: []string{"v1", "contracts"}, methods: map[string]bool{"GET": true}},
 	{name: "contract_get", segments: []string{"v1", "contracts", "{contract_id}"}, methods: map[string]bool{"GET": true}},
@@ -57,6 +62,7 @@ type Server struct {
 	cfg        config.Config
 	engine     *engine.Engine
 	acct       *account.Service
+	pf         *portfolio.Service
 	st         *store.Store
 	clk        clock.Clock
 	log        *slog.Logger
@@ -77,7 +83,7 @@ func NewServer(cfg config.Config, eng *engine.Engine, acct *account.Service, st 
 	if clk == nil {
 		clk = clock.System()
 	}
-	s := &Server{cfg: cfg, engine: eng, acct: acct, st: st, clk: clk, log: logger,
+	s := &Server{cfg: cfg, engine: eng, acct: acct, pf: portfolio.NewService(st, acct, clk, logger), st: st, clk: clk, log: logger,
 		limiter: NewRateLimiter(cfg.HTTP.RateLimit.TableCapacity, cfg.HTTP.RateLimit.TableIdleTTL.D(), clk),
 		proxies: newTrustedProxies(cfg.HTTP.TrustedProxies)}
 	s.dbOK.Store(true)
@@ -416,6 +422,14 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, match *routeMa
 		return s.handleCreateAccount(w, r)
 	case "account_get":
 		return s.handleGetAccount(w, r, match.params["account_key"])
+	case "account_snapshot":
+		return s.handleAccountSnapshot(w, r, match.params["account_key"])
+	case "account_orders":
+		return s.handleAccountOrders(w, r, match.params["account_key"])
+	case "account_trades":
+		return s.handleAccountTrades(w, r, match.params["account_key"])
+	case "account_stats":
+		return s.handleAccountStats(w, r, match.params["account_key"])
 	case "contract_create":
 		return s.handleCreateContract(w, r)
 	case "contract_list":

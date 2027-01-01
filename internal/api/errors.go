@@ -14,6 +14,7 @@ import (
 	"github.com/zsmatrix62/rs-pactum/internal/broker"
 	"github.com/zsmatrix62/rs-pactum/internal/contract"
 	"github.com/zsmatrix62/rs-pactum/internal/engine"
+	"github.com/zsmatrix62/rs-pactum/internal/portfolio"
 	"github.com/zsmatrix62/rs-pactum/internal/store"
 )
 
@@ -92,8 +93,14 @@ func mapError(err error) *APIError {
 		}
 		return &APIError{Status: http.StatusTooManyRequests, Code: "RATE_LIMITED", Message: "rate limited", RetryAfter: ra}
 	}
-	if errors.Is(err, engine.ErrCalendarUnavailable) {
+	if errors.Is(err, engine.ErrCalendarUnavailable) || errors.Is(err, portfolio.ErrCalendarUnavailable) {
 		return newAPIError(http.StatusServiceUnavailable, "CALENDAR_UNAVAILABLE", "calendar unavailable")
+	}
+	if errors.Is(err, portfolio.ErrUnsupported) {
+		return newAPIError(http.StatusNotImplemented, "CAPABILITY_UNSUPPORTED", "broker capability unsupported")
+	}
+	if errors.Is(err, portfolio.ErrDataIncomplete) {
+		return newAPIError(http.StatusServiceUnavailable, "BROKER_DATA_INCOMPLETE", "broker data incomplete")
 	}
 	var unavail *account.BrokerUnavailableError
 	if errors.As(err, &unavail) {

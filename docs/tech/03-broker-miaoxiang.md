@@ -137,3 +137,11 @@ internal/broker/miaoxiang/
   7. 下单/撤单：payload 精确 number、成功单号形态与缺失单号 Accepted、Rejected 文案、取消 data 忽略、rmsg 仅对象字符串、按 ID 反查/失败、缓存失效；
   8. Rust parity 测试文件 `rust_parity_test.go` 覆盖上述协议边界与缓存语义。
 - 真实妙想 e2e 仍为 `integration` tag + 凭据环境变量（不进默认 CI，凭据不入库/日志）；`TestMiaoxiangReadOnlyLogin` 只读校验；不要求生产环境直接对拍。
+
+## Gate P 能力与字段扩展
+
+- `Capabilities`：`RichSnapshot=true`，`OrderHistory/TradeHistory/Fees=false`。
+- 快照扩展读取 `totalAssets`、`totalPosValue`、`totalProfit` 及持仓 `secName`/`priceDec`/`price`/`dayProfit`；逐仓市值由券商现价×数量推导，逐仓成本价/持仓盈亏无来源保持 null，不可得字段不填 0。
+- 委托补充 `secName`、`AvgPriceMicros`、`UpdatedAt`（无更新时间回退委托时间）；仅当日委托可得。内部 `Trades` 仍按当日委托聚合供引擎撮合对账使用，但 Gate P 不把它当作逐笔成交。
+- Gate P 边界：历史区间委托返回 `501 CAPABILITY_UNSUPPORTED`；`/trades`、`/stats` 返回 `501 CAPABILITY_UNSUPPORTED`；快照字段缺失为 null 并在 API 文档能力矩阵中明确。
+- 并发：Adapter 增加互斥锁串行化所有公开方法（登录/续期/查询/下单/撤单），保护缓存、委托码映射与客户端限频字段，使 Gate P 只读可与引擎并发调用而不持账户锁。

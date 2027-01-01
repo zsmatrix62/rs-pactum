@@ -175,10 +175,17 @@ func (e *Engine) calendarAvailable(ctx context.Context, now time.Time) (bool, er
 	return hasNext, nil
 }
 
+func calendarLookbackStart(now time.Time) time.Time {
+	year := now.In(market.BeijingLocation()).Year()
+	// Keep three prior years so stats lookbacks up to 500 trading days are
+	// fully covered even at the start of a calendar year.
+	return time.Date(year-3, 1, 1, 0, 0, 0, 0, market.BeijingLocation())
+}
+
 func (e *Engine) RefreshCalendar(ctx context.Context) error {
 	now := e.clk.Now()
 	year := now.In(market.BeijingLocation()).Year()
-	start := time.Date(year, 1, 1, 0, 0, 0, 0, market.BeijingLocation())
+	start := calendarLookbackStart(now)
 	end := time.Date(year+1, 12, 31, 0, 0, 0, 0, market.BeijingLocation())
 	days, err := e.calendar.TradingDays(ctx, start, end)
 	if err != nil {
@@ -205,6 +212,8 @@ func (e *Engine) ensureCalendar(ctx context.Context) error {
 			}
 			needsDaily = true
 		} else if meta.RefreshedAt.Before(e.lastCalendarRefreshTarget(now)) {
+			needsDaily = true
+		} else if meta.RangeStart > market.BeijingDate(calendarLookbackStart(now)) {
 			needsDaily = true
 		}
 	}

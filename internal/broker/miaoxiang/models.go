@@ -258,8 +258,29 @@ func rawIntDefault(raw json.RawMessage, def int64) int64 {
 }
 
 type PositionsData struct {
-	AvailBalance DecLike    `json:"availBalance"`
-	PosList      []Position `json:"posList"`
+	AvailBalance  DecLike    `json:"availBalance"`
+	TotalAssets   DecLike    `json:"totalAssets"`
+	TotalPosValue DecLike    `json:"totalPosValue"`
+	TotalProfit   DecLike    `json:"totalProfit"`
+	PosCount      *IntLike   `json:"posCount"`
+	PosList       []Position `json:"posList"`
+}
+
+func parseDecLike(raw json.RawMessage) DecLike {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return ""
+	}
+	if t[0] == '"' {
+		if s, ok := rawStringValue(t); ok {
+			return DecLike(s)
+		}
+		return ""
+	}
+	if t[0] == '-' || (t[0] >= '0' && t[0] <= '9') {
+		return DecLike(string(t))
+	}
+	return ""
 }
 
 func (d *PositionsData) UnmarshalJSON(b []byte) error {
@@ -269,21 +290,23 @@ func (d *PositionsData) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 	var w struct {
-		AvailBalance json.RawMessage `json:"availBalance"`
-		PosList      json.RawMessage `json:"posList"`
+		AvailBalance  json.RawMessage `json:"availBalance"`
+		TotalAssets   json.RawMessage `json:"totalAssets"`
+		TotalPosValue json.RawMessage `json:"totalPosValue"`
+		TotalProfit   json.RawMessage `json:"totalProfit"`
+		PosCount      json.RawMessage `json:"posCount"`
+		PosList       json.RawMessage `json:"posList"`
 	}
 	if err := json.Unmarshal(trimmed, &w); err != nil {
 		return nil
 	}
-	at := bytes.TrimSpace(w.AvailBalance)
-	if len(at) > 0 && !bytes.Equal(at, []byte("null")) {
-		if at[0] == '"' {
-			if s, ok := rawStringValue(at); ok {
-				d.AvailBalance = DecLike(s)
-			}
-		} else if at[0] == '-' || (at[0] >= '0' && at[0] <= '9') {
-			d.AvailBalance = DecLike(string(at))
-		}
+	d.AvailBalance = parseDecLike(w.AvailBalance)
+	d.TotalAssets = parseDecLike(w.TotalAssets)
+	d.TotalPosValue = parseDecLike(w.TotalPosValue)
+	d.TotalProfit = parseDecLike(w.TotalProfit)
+	if v, ok := rawIntValue(w.PosCount); ok {
+		x := IntLike(v)
+		d.PosCount = &x
 	}
 	pt := bytes.TrimSpace(w.PosList)
 	if len(pt) > 0 && pt[0] == '[' {
@@ -303,8 +326,12 @@ func (d *PositionsData) UnmarshalJSON(b []byte) error {
 
 type Position struct {
 	SecCode    StringLike `json:"secCode"`
+	SecName    StringLike `json:"secName"`
 	Count      *IntLike   `json:"count"`
 	AvailCount *IntLike   `json:"availCount"`
+	PriceDec   *IntLike   `json:"priceDec"`
+	Price      *IntLike   `json:"price"`
+	DayProfit  DecLike    `json:"dayProfit"`
 }
 
 func (p *Position) UnmarshalJSON(b []byte) error {
@@ -314,8 +341,12 @@ func (p *Position) UnmarshalJSON(b []byte) error {
 	}
 	var w struct {
 		SecCode    json.RawMessage `json:"secCode"`
+		SecName    json.RawMessage `json:"secName"`
 		Count      json.RawMessage `json:"count"`
 		AvailCount json.RawMessage `json:"availCount"`
+		PriceDec   json.RawMessage `json:"priceDec"`
+		Price      json.RawMessage `json:"price"`
+		DayProfit  json.RawMessage `json:"dayProfit"`
 	}
 	if err := json.Unmarshal(trimmed, &w); err != nil {
 		return err
@@ -325,6 +356,9 @@ func (p *Position) UnmarshalJSON(b []byte) error {
 		return errors.New("missing secCode")
 	}
 	*p = Position{SecCode: StringLike(code)}
+	if name, ok := rawStringValue(w.SecName); ok {
+		p.SecName = StringLike(name)
+	}
 	if v, ok := rawIntValue(w.Count); ok {
 		x := IntLike(v)
 		p.Count = &x
@@ -333,21 +367,32 @@ func (p *Position) UnmarshalJSON(b []byte) error {
 		x := IntLike(v)
 		p.AvailCount = &x
 	}
+	if v, ok := rawIntValue(w.PriceDec); ok {
+		x := IntLike(v)
+		p.PriceDec = &x
+	}
+	if v, ok := rawIntValue(w.Price); ok {
+		x := IntLike(v)
+		p.Price = &x
+	}
+	p.DayProfit = parseDecLike(w.DayProfit)
 	return nil
 }
 
 type Order struct {
-	ID            StringLike
-	SecCode       StringLike
-	Status        IntLike
-	Drt           IntLike
-	PriceDec      IntLike
-	Price         IntLike
-	Count         IntLike
-	TradeCount    IntLike
-	TradePrice    IntLike
-	Time          IntLike
-	AvgPriceCents *broker.PriceCents
+	ID             StringLike
+	SecCode        StringLike
+	SecName        StringLike
+	Status         IntLike
+	Drt            IntLike
+	PriceDec       IntLike
+	Price          IntLike
+	Count          IntLike
+	TradeCount     IntLike
+	TradePrice     IntLike
+	Time           IntLike
+	AvgPriceCents  *broker.PriceCents
+	AvgPriceMicros *broker.PriceMicros
 }
 
 func (o *Order) UnmarshalJSON(b []byte) error {
@@ -358,6 +403,7 @@ func (o *Order) UnmarshalJSON(b []byte) error {
 	var w struct {
 		ID         json.RawMessage `json:"id"`
 		SecCode    json.RawMessage `json:"secCode"`
+		SecName    json.RawMessage `json:"secName"`
 		Status     json.RawMessage `json:"status"`
 		Drt        json.RawMessage `json:"drt"`
 		PriceDec   json.RawMessage `json:"priceDec"`
@@ -391,9 +437,11 @@ func (o *Order) UnmarshalJSON(b []byte) error {
 	tradeCount := rawIntDefault(w.TradeCount, 0)
 	tradePrice := rawIntDefault(w.TradePrice, 0)
 	ts := rawIntDefault(w.Time, 0)
+	name, _ := rawStringValue(w.SecName)
 	*o = Order{
 		ID:         StringLike(strings.TrimSpace(id)),
 		SecCode:    StringLike(strings.TrimSpace(code)),
+		SecName:    StringLike(strings.TrimSpace(name)),
 		Status:     IntLike(status),
 		Drt:        IntLike(drt),
 		PriceDec:   IntLike(priceDec),
@@ -413,9 +461,57 @@ func (o *Order) UnmarshalJSON(b []byte) error {
 				v := broker.PriceCents(cents)
 				o.AvgPriceCents = &v
 			}
+			if micros, err := scaledPriceToMicros(effective, priceDec); err == nil && micros > 0 {
+				m := broker.PriceMicros(micros)
+				o.AvgPriceMicros = &m
+			}
 		}
 	}
 	return nil
+}
+
+func scaledPriceToMicros(value, priceDec int64) (int64, error) {
+	if priceDec < 0 {
+		return 0, errors.New("priceDec out of range")
+	}
+	if priceDec <= 6 {
+		mult := int64(1)
+		for i := priceDec; i < 6; i++ {
+			mult *= 10
+		}
+		if value > math.MaxInt64/mult || value < math.MinInt64/mult {
+			return 0, errors.New("price overflow")
+		}
+		return value * mult, nil
+	}
+	exp := priceDec - 6
+	if exp >= 20 {
+		return 0, nil
+	}
+	var divisor uint64 = 1
+	for i := int64(0); i < exp; i++ {
+		divisor *= 10
+	}
+	neg := value < 0
+	var abs uint64
+	if neg {
+		abs = uint64(-(value + 1)) + 1
+	} else {
+		abs = uint64(value)
+	}
+	q := abs / divisor
+	rem := abs % divisor
+	if rem >= divisor/2 {
+		q++
+	}
+	if q > uint64(math.MaxInt64) {
+		return 0, errors.New("price overflow")
+	}
+	out := int64(q)
+	if neg {
+		out = -out
+	}
+	return out, nil
 }
 
 func scaledPriceToCents(value, priceDec int64) (int64, error) {

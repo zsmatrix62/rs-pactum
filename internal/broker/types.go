@@ -18,14 +18,18 @@ const (
 type Side string
 
 const (
-	SideBuy  Side = "buy"
-	SideSell Side = "sell"
+	SideBuy   Side = "buy"
+	SideSell  Side = "sell"
+	SideOther Side = "other"
 )
 
 type Symbol string
 
 type Qty int64
 type PriceCents int64
+
+// PriceMicros is a price in 1e-6 yuan units (preserves broker decimal precision).
+type PriceMicros int64
 
 type OrderStatus string
 
@@ -52,6 +56,11 @@ type Capabilities struct {
 	OddLotSellAllowed    bool
 	CancelIsAsync        bool
 	OrderReportsComplete bool
+	// Gate P read-only data capabilities.
+	RichSnapshot bool
+	OrderHistory bool
+	TradeHistory bool
+	Fees         bool
 }
 
 type Credential struct {
@@ -195,17 +204,21 @@ type TradeQuery struct {
 }
 
 type RemoteOrder struct {
-	Ref             OrderRef
-	Symbol          Symbol
-	Side            Side
-	Qty             Qty
-	FilledQty       Qty
-	LimitPriceCents *PriceCents
-	AvgPriceCents   *PriceCents
-	Status          OrderStatus
-	RawStatus       string
-	RejectReason    string
-	OrderTime       time.Time
+	Ref              OrderRef
+	Symbol           Symbol
+	Name             string
+	Side             Side
+	Qty              Qty
+	FilledQty        Qty
+	LimitPriceCents  *PriceCents
+	LimitPriceMicros *PriceMicros
+	AvgPriceCents    *PriceCents
+	AvgPriceMicros   *PriceMicros
+	Status           OrderStatus
+	RawStatus        string
+	RejectReason     string
+	OrderTime        time.Time
+	UpdatedAt        *time.Time
 }
 
 type OrderList struct {
@@ -214,11 +227,28 @@ type OrderList struct {
 }
 
 type RemoteFill struct {
-	Ref        OrderRef
-	TradeID    string
-	PriceCents PriceCents
-	Qty        Qty
-	TradedAt   time.Time
+	Ref           OrderRef
+	TradeID       string
+	BrokerTradeNo string
+	Symbol        Symbol
+	Name          string
+	Side          Side
+	PriceCents    PriceCents
+	PriceMicros   PriceMicros
+	Qty           Qty
+	AmountCents   *int64
+	TradedAt      time.Time
+	Fees          *FillFees
+}
+
+// FillFees holds broker-reported per-fill fees. Nil fields mean the broker did
+// not provide that component (never silently treated as zero).
+type FillFees struct {
+	CommissionCents  *int64
+	StampTaxCents    *int64
+	TransferFeeCents *int64
+	OtherFeeCents    *int64
+	TotalCents       *int64
 }
 
 type TradeList struct {
@@ -227,15 +257,25 @@ type TradeList struct {
 }
 
 type AccountSnapshot struct {
-	CashCents  int64
-	Positions  []Position
-	ObservedAt time.Time
+	CashCents        int64
+	TotalAssetsCents *int64
+	MarketValueCents *int64
+	TodayPnLCents    *int64
+	FloatingPnLCents *int64
+	Positions        []Position
+	ObservedAt       time.Time
 }
 
 type Position struct {
-	Symbol      Symbol
-	TotalQty    Qty
-	SellableQty Qty
+	Symbol           Symbol
+	Name             string
+	TotalQty         Qty
+	SellableQty      Qty
+	MarketValueCents *int64
+	LastPriceMicros  *PriceMicros
+	CostPriceMicros  *PriceMicros
+	PositionPnLCents *int64
+	TodayPnLCents    *int64
 }
 
 type Broker interface {

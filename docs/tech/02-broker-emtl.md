@@ -121,3 +121,12 @@
   8. `FormatFloat`、RSA 密文长度 128/明文 117 字节边界、`ctx` 超时；
   9. 编译期契约：`var _ broker.Broker = (*Adapter)(nil)`。
 - 真实 EMTL 网络测试加 `integration` build tag，不进 CI、不碰实盘；OCR 单测用 `FixedCodeSolver`。
+
+## Gate P 只读数据扩展
+
+- `Capabilities` 增加 `RichSnapshot` / `OrderHistory` / `TradeHistory` / `Fees`（EMTL 全为 true）。
+- 快照：`RMBZzc`（回退 `Zzc`）→ 总资产，`totalSecMkval`（缺失时按全部持仓 `Zxsz` 求和）→ 持仓市值，`Kyzj` → 可用资金，`Dryk` 空值保持 null；持仓浮盈取各仓 `Ckyk` 之和（不全时回退 `Ljyk`）。持仓字段：`Zqmc`、`Cbjg`（回退 `Ckcbj`）→ 成本价、`Zxjg`、`Zxsz`、`Ckyk`、`Dryk`。价格统一解析为 1e-6 元（`PriceMicros`）。
+- 委托：方向优先 `Mmlb_bs`，其次 `Mmlb`（兼容 `8B`/`3m` 等，按 `Mmsm` 回退）；北交所 `Market=B` 映射 `.BJ`；`Wtjg=0` 的非交易类委托保留且 `side=other`；`updated_at` 取 `Wtsj2`/`Wtsj`（无更新字段时等于委托时间）。
+- 历史分页/补齐：先按 730 天窗口切分；上游历史接口单次最多返回 999 行，触顶（或上游 `Count > len(Data)`）时对日期区间二分递归补齐（最多 48 次请求，单日仍触顶/超限或达到请求上限则 `Complete=false`，Gate P 映射 `BROKER_DATA_INCOMPLETE`）。去重键为 `Ref.ID`/`Ref.ID|TradeID`；外部/手工委托与北交所委托一并返回。
+- 成交：历史成交无 `Wtrq` 时回退 `Cjrq` 生成委托关联；方向/名称/金额 `Cjje` 入模；费用 `Sxf`（佣金）、`Yhs`（印花税）、`Ghf`（过户费）、其余规费/清算费等并入 `other`，`total = commission+stamp+transfer+other`（`Jsxf` 为内部构成不重复加总）；缺失 `Cjbh` 的成交使用确定性回退 `trade_id`，`broker_trade_no` 保持为空/null。
+- 测试：`gatep_test.go` 覆盖富快照、北交所/非交易类方向、历史成交字段回退与费用、999 行上限递归补齐与去重。

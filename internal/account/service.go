@@ -853,6 +853,31 @@ func (s *Service) WithBroker(ctx context.Context, key contract.AccountKey, fn fu
 	return err
 }
 
+// BrokerForRead returns the current online broker handle without triggering a
+// login. Gate P read endpoints use it so client polling cannot consume login
+// budget or race a new login; callers must verify account ownership first.
+func (s *Service) BrokerForRead(ctx context.Context, key contract.AccountKey) (broker.Broker, error) {
+	e := s.entryFor(key)
+	if e == nil {
+		if _, err := s.st.GetAccountByKey(ctx, key); err != nil {
+			return nil, err
+		}
+		return nil, &AccountOfflineError{Reason: broker.OfflineNetwork}
+	}
+	e.mu.Lock()
+	state := e.state
+	b := e.broker
+	e.mu.Unlock()
+	if state.Status != broker.SessionOnline || b == nil {
+		reason := state.OfflineReason
+		if reason == "" {
+			reason = broker.OfflineNetwork
+		}
+		return nil, &AccountOfflineError{Reason: reason, NextRetryAt: state.NextRetryAt}
+	}
+	return b, nil
+}
+
 // loginEntryLocked performs login while e.mu is held.
 func (s *Service) loginEntryLocked(ctx context.Context, e *entry, now time.Time) error {
 	key := e.row.AccountKey

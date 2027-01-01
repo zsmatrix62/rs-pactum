@@ -207,6 +207,80 @@ func ParseDecimalCents(raw string) (int64, bool) {
 	return cents, true
 }
 
+// ParseDecimalMicros parses a decimal yuan string into 1e-6 yuan units.
+// Extra fractional digits beyond 6 are rounded half-up.
+func ParseDecimalMicros(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	s = strings.ReplaceAll(s, ",", "")
+	if s == "" {
+		return 0, false
+	}
+	negative := false
+	if s[0] == '+' || s[0] == '-' {
+		negative = s[0] == '-'
+		s = s[1:]
+		if s == "" {
+			return 0, false
+		}
+	}
+	whole := s
+	frac := ""
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		whole = s[:i]
+		frac = s[i+1:]
+		if strings.ContainsRune(frac, '.') {
+			return 0, false
+		}
+	}
+	if whole == "" && frac == "" {
+		return 0, false
+	}
+	if whole != "" && !allDigits(whole) {
+		return 0, false
+	}
+	if frac != "" && !allDigits(frac) {
+		return 0, false
+	}
+	var wholeVal int64
+	if whole != "" {
+		v, err := strconv.ParseInt(whole, 10, 64)
+		if err != nil || v < 0 {
+			return 0, false
+		}
+		wholeVal = v
+	}
+	fracDigits := "000000"
+	if len(frac) >= 1 {
+		fracDigits = frac[:min(len(frac), 6)] + fracDigits[min(len(frac), 6):]
+	}
+	fracVal, err := strconv.ParseInt(fracDigits, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if wholeVal > maxInt64/1_000_000 {
+		return 0, false
+	}
+	micros := wholeVal * 1_000_000
+	if micros > maxInt64-fracVal {
+		return 0, false
+	}
+	micros += fracVal
+	if len(frac) >= 7 && frac[6] >= '5' {
+		if micros == maxInt64 {
+			return 0, false
+		}
+		micros++
+	}
+	if negative {
+		return -micros, true
+	}
+	return micros, true
+}
+
 // ParseIntString parses a decimal integer string (commas ignored).
 func ParseIntString(raw string) (int64, bool) {
 	s := strings.TrimSpace(raw)

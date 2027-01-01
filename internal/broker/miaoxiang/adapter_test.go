@@ -127,7 +127,7 @@ func TestCompileContractAndCapabilities(t *testing.T) {
 		t.Fatalf("kind = %q", a.Kind())
 	}
 	caps := a.Capabilities()
-	if caps != (broker.Capabilities{HasSession: false, OddLotSellAllowed: false, CancelIsAsync: true, OrderReportsComplete: false}) {
+	if caps != (broker.Capabilities{HasSession: false, OddLotSellAllowed: false, CancelIsAsync: true, OrderReportsComplete: false, RichSnapshot: true}) {
 		t.Fatalf("capabilities = %+v", caps)
 	}
 	if st := a.SessionState(); st.Status != broker.SessionOffline {

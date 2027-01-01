@@ -84,6 +84,7 @@ type OrderRow struct {
 	Wtsj2  StringLike `json:"Wtsj2"`
 	Wtbh   StringLike `json:"Wtbh"`
 	Zqdm   StringLike `json:"Zqdm"`
+	Zqmc   StringLike `json:"Zqmc"`
 	Market StringLike `json:"Market"`
 	Mmlb   StringLike `json:"Mmlb"`
 	MmlbBS StringLike `json:"Mmlb_bs"`
@@ -95,6 +96,7 @@ type OrderRow struct {
 	Cjjg   StringLike `json:"Cjjg"`
 	Cjje   StringLike `json:"Cjje"`
 	Bzxx   StringLike `json:"Bzxx"`
+	Bpsj   StringLike `json:"Bpsj"`
 }
 
 // TradeRow is a strong-typed current/history trade row.
@@ -104,26 +106,53 @@ type TradeRow struct {
 	Cjsj   StringLike `json:"Cjsj"`
 	Cjsj2  StringLike `json:"Cjsj2"`
 	Cjbh   StringLike `json:"Cjbh"`
+	Cjxh   StringLike `json:"Cjxh"`
 	Wtbh   StringLike `json:"Wtbh"`
 	Zqdm   StringLike `json:"Zqdm"`
+	Zqmc   StringLike `json:"Zqmc"`
 	Market StringLike `json:"Market"`
+	Mmlb   StringLike `json:"Mmlb"`
+	MmlbBS StringLike `json:"Mmlb_bs"`
+	Mmsm   StringLike `json:"Mmsm"`
 	Cjjg   StringLike `json:"Cjjg"`
 	Wtjg   StringLike `json:"Wtjg"`
 	Cjsl   StringLike `json:"Cjsl"`
 	Cjje   StringLike `json:"Cjje"`
+	Sxf    StringLike `json:"Sxf"`
+	Yhs    StringLike `json:"Yhs"`
+	Ghf    StringLike `json:"Ghf"`
+	Jygf   StringLike `json:"Jygf"`
+	Zgf    StringLike `json:"Zgf"`
+	Jsf    StringLike `json:"Jsf"`
+	Qsf    StringLike `json:"Qsf"`
+	Qtf    StringLike `json:"Qtf"`
+	Qtfy   StringLike `json:"Qtfy"`
 }
 
 // AssetRow is Data[0] of the normal account asset query.
 type AssetRow struct {
-	Kyzj      StringLike        `json:"Kyzj"`
-	Positions []json.RawMessage `json:"positions"`
+	RMBZzc        StringLike        `json:"RMBZzc"`
+	Zzc           StringLike        `json:"Zzc"`
+	Kyzj          StringLike        `json:"Kyzj"`
+	Zxsz          StringLike        `json:"Zxsz"`
+	TotalSecMkval StringLike        `json:"totalSecMkval"`
+	Dryk          StringLike        `json:"Dryk"`
+	Ljyk          StringLike        `json:"Ljyk"`
+	Positions     []json.RawMessage `json:"positions"`
 }
 
 // PositionRow is one position inside AssetRow.Positions.
 type PositionRow struct {
 	Zqdm   StringLike  `json:"Zqdm"`
+	Zqmc   StringLike  `json:"Zqmc"`
 	Zqsl   StringLike  `json:"Zqsl"`
 	Kysl   *StringLike `json:"Kysl"`
 	Sssl   *StringLike `json:"Sssl"`
 	Market StringLike  `json:"Market"`
+	Zxjg   StringLike  `json:"Zxjg"`
+	Zxsz   StringLike  `json:"Zxsz"`
+	Cbjg   StringLike  `json:"Cbjg"`
+	Ckcbj  StringLike  `json:"Ckcbj"`
+	Ckyk   StringLike  `json:"Ckyk"`
+	Dryk   StringLike  `json:"Dryk"`
 }

@@ -119,3 +119,10 @@
 
 - `clock.Clock/Ticker`；broker/行情 HTTP `http.RoundTripper`/`http.Client` 注入（回放录制响应）；仅测试可见的 engine `IDGen` 与 `Hooks`（生产恒 nil）；退避抖动/限流阈值/审计大小上限/提交超时可配置；迁移作为可调用库（`store.Migrate`）。
 - 测试性能：`-short` 快速通道；独立库并发；CI 缓存；nightly 加长；`-race` job 与 `CGO_ENABLED=0` 构建 job 分离。
+
+## Gate P 验证增补
+
+- 领域单测：`internal/portfolio/stats_test.go` 覆盖 FIFO 部分匹配、未匹配卖出不计收益、盈利/亏损笔数、区间前累计起点、最大回撤、逐日费用缺失不填 0、`all` 区间与日历不足 fail-closed。
+- 适配器单测：`internal/broker/emtl/gatep_test.go` 覆盖富快照字段/价格微元、`Market=B`→`.BJ`、非交易类 `side=other`、历史成交 `Wtrq` 回退/费用映射/缺 `Cjbh` 回退、999 行触顶递归拆分补齐；`internal/broker/miaoxiang/gatep_test.go` 覆盖富快照/委托名称与精度、缺失字段 null。
+- API 集成：`internal/api/gatep_integration_test.go`（真实 MySQL）覆盖快照缓存与过期刷新、委托游标稳定分页与 `contract_id` 关联、成交费用/null、统计口径、跨 caller 404、非法查询/游标 400、日历不足 503、妙想 501、只读不新增登录。
+- 真实只读核对：EMTL 实盘（不下单）验证快照字段、全量历史委托（1675 笔，含北交所/非交易类）与成交（1134 笔，含缺成交编号回退）完整返回、FIFO 统计与旧客户端按委托口径逐项一致（最近 10 个交易日已实现 2570.86、盈 13/亏 10，差异 0）；妙想模拟盘验证快照读写与能力矩阵（历史/成交/统计显式 501）。

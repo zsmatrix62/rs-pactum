@@ -183,6 +183,40 @@ func (s *Store) BoundBrokerOrderIDs(ctx context.Context, accountKey contract.Acc
 	return out, rows.Err()
 }
 
+// BrokerOrderLink maps a broker-assigned order reference back to the pactum
+// contract/order that submitted it. External/manual broker orders have no link.
+type BrokerOrderLink struct {
+	ContractID      contract.ContractID
+	OrderID         contract.OrderID
+	BrokerOrderID   string
+	BrokerOrderNo   string
+	BrokerOrderDate string
+}
+
+func (s *Store) ListBrokerOrderLinks(ctx context.Context, accountKey contract.AccountKey) ([]BrokerOrderLink, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT contract_id, order_id, broker_order_id, broker_order_no, broker_order_date FROM pctm_orders WHERE account_key=? AND broker_order_id IS NOT NULL`, accountKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]BrokerOrderLink, 0)
+	for rows.Next() {
+		var link BrokerOrderLink
+		var brokerID, brokerNo sql.NullString
+		var brokerDate sql.NullTime
+		if err := rows.Scan(&link.ContractID, &link.OrderID, &brokerID, &brokerNo, &brokerDate); err != nil {
+			return nil, err
+		}
+		link.BrokerOrderID = brokerID.String
+		link.BrokerOrderNo = brokerNo.String
+		if brokerDate.Valid {
+			link.BrokerOrderDate = brokerDate.Time.Format("20060102")
+		}
+		out = append(out, link)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ContractHasStartedPendingSubmit(ctx context.Context, contractID contract.ContractID) (bool, error) {
 	var n int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pctm_orders WHERE contract_id=? AND status='pending_submit' AND submit_started_at IS NOT NULL`, contractID).Scan(&n); err != nil {

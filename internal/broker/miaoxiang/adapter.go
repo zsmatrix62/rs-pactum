@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zsmatrix62/rs-pactum/internal/broker"
@@ -32,6 +33,7 @@ type ordersCacheEntry struct {
 }
 
 type Adapter struct {
+	mu             sync.Mutex
 	client         *client
 	apiKey         string
 	orderCodes     map[string]string
@@ -51,10 +53,20 @@ func (a *Adapter) Capabilities() broker.Capabilities {
 		OddLotSellAllowed:    false,
 		CancelIsAsync:        true,
 		OrderReportsComplete: false,
+		RichSnapshot:         true,
+		OrderHistory:         false,
+		TradeHistory:         false,
+		Fees:                 false,
 	}
 }
 
 func (a *Adapter) SessionState() broker.SessionState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sessionStateLocked()
+}
+
+func (a *Adapter) sessionStateLocked() broker.SessionState {
 	if a.apiKey != "" {
 		return broker.SessionState{Status: broker.SessionOnline}
 	}
@@ -203,9 +215,11 @@ func (a *Adapter) ordersData(ctx context.Context) (*OrdersData, *broker.BrokerEr
 }
 
 func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.SessionState, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	key := strings.TrimSpace(req.Credential.APIKey)
 	if key == "" {
-		return a.SessionState(), &broker.BrokerError{
+		return a.sessionStateLocked(), &broker.BrokerError{
 			Kind:          broker.ErrInvalidInput,
 			MaybeSent:     false,
 			LoginAttempts: 1,
@@ -220,7 +234,7 @@ func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.Se
 	if err != nil {
 		a.apiKey = ""
 		a.clearStateCaches()
-		return a.SessionState(), addLoginAttempt(err)
+		return a.sessionStateLocked(), addLoginAttempt(err)
 	}
 	if !env.success() {
 		rawMsg := env.message()
@@ -234,7 +248,7 @@ func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.Se
 		} else if hasAuthKeyword(rawMsg) {
 			kind = broker.ErrAuthFailed
 		}
-		return a.SessionState(), &broker.BrokerError{
+		return a.sessionStateLocked(), &broker.BrokerError{
 			Kind:          kind,
 			MaybeSent:     false,
 			LoginAttempts: 1,
@@ -245,9 +259,11 @@ func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.Se
 }
 
 func (a *Adapter) Renew(ctx context.Context, req broker.RenewRequest) (broker.SessionState, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	key := a.apiKey
 	if key == "" {
-		return a.SessionState(), &broker.BrokerError{
+		return a.sessionStateLocked(), &broker.BrokerError{
 			Kind:          broker.ErrAuthFailed,
 			MaybeSent:     false,
 			LoginAttempts: 1,
@@ -256,7 +272,7 @@ func (a *Adapter) Renew(ctx context.Context, req broker.RenewRequest) (broker.Se
 	}
 	env, err := a.positionsReply(ctx)
 	if err != nil {
-		return a.SessionState(), addLoginAttempt(err)
+		return a.sessionStateLocked(), addLoginAttempt(err)
 	}
 	if !env.success() {
 		rawMsg := env.message()
@@ -268,7 +284,7 @@ func (a *Adapter) Renew(ctx context.Context, req broker.RenewRequest) (broker.Se
 		if strings.TrimSpace(rawMsg) == "" {
 			summary = "妙想会话校验失败"
 		}
-		return a.SessionState(), &broker.BrokerError{
+		return a.sessionStateLocked(), &broker.BrokerError{
 			Kind:          kind,
 			MaybeSent:     false,
 			LoginAttempts: 1,
@@ -290,9 +306,12 @@ func (a *Adapter) snapshotFromData(data *PositionsData) (broker.AccountSnapshot,
 		return broker.AccountSnapshot{}, errors.New("negative availBalance")
 	}
 	positions := make([]broker.Position, 0, len(data.PosList))
+	var daySum int64
+	dayComplete := len(data.PosList) > 0
 	for _, p := range data.PosList {
 		sym, ok := mapSecCode(string(p.SecCode))
 		if !ok {
+			dayComplete = false
 			continue
 		}
 		var total, avail int64
@@ -311,20 +330,68 @@ func (a *Adapter) snapshotFromData(data *PositionsData) (broker.AccountSnapshot,
 		if avail > total {
 			avail = total
 		}
-		positions = append(positions, broker.Position{
+		pos := broker.Position{
 			Symbol:      sym,
+			Name:        strings.TrimSpace(string(p.SecName)),
 			TotalQty:    broker.Qty(total),
 			SellableQty: broker.Qty(avail),
-		})
+		}
+		if p.Price != nil {
+			priceDec := int64(2)
+			if p.PriceDec != nil {
+				priceDec = int64(*p.PriceDec)
+			}
+			if micros, err := scaledPriceToMicros(int64(*p.Price), priceDec); err == nil && micros > 0 {
+				m := broker.PriceMicros(micros)
+				pos.LastPriceMicros = &m
+				if total > 0 {
+					mv := (micros*total + 5000) / 10000
+					pos.MarketValueCents = &mv
+				}
+			}
+		}
+		if raw := strings.TrimSpace(string(p.DayProfit)); raw != "" {
+			if v, err := p.DayProfit.Cents(); err == nil {
+				pos.TodayPnLCents = &v
+				daySum += v
+			} else {
+				dayComplete = false
+			}
+		} else {
+			dayComplete = false
+		}
+		positions = append(positions, pos)
 	}
-	return broker.AccountSnapshot{
+	snap := broker.AccountSnapshot{
 		CashCents:  cash,
 		Positions:  positions,
 		ObservedAt: a.client.clock.Now(),
-	}, nil
+	}
+	if data.TotalAssets != "" {
+		if v, err := data.TotalAssets.Cents(); err == nil {
+			snap.TotalAssetsCents = &v
+		}
+	}
+	if data.TotalPosValue != "" {
+		if v, err := data.TotalPosValue.Cents(); err == nil {
+			snap.MarketValueCents = &v
+		}
+	}
+	if data.TotalProfit != "" {
+		if v, err := data.TotalProfit.Cents(); err == nil {
+			snap.FloatingPnLCents = &v
+		}
+	}
+	if dayComplete {
+		v := daySum
+		snap.TodayPnLCents = &v
+	}
+	return snap, nil
 }
 
 func (a *Adapter) Snapshot(ctx context.Context) (broker.AccountSnapshot, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.apiKey == "" {
 		return broker.AccountSnapshot{}, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: errMissingKey.Error()}
 	}
@@ -501,13 +568,19 @@ func mapOrder(o Order) (broker.RemoteOrder, bool) {
 		reason = "废单"
 	}
 	var limit *broker.PriceCents
+	var limitMicros *broker.PriceMicros
 	if price := int64(o.Price); price > 0 {
 		if cents, err := scaledPriceToCents(price, int64(o.PriceDec)); err == nil && cents > 0 {
 			v := broker.PriceCents(cents)
 			limit = &v
 		}
+		if micros, err := scaledPriceToMicros(price, int64(o.PriceDec)); err == nil && micros > 0 {
+			m := broker.PriceMicros(micros)
+			limitMicros = &m
+		}
 	}
 	var avg *broker.PriceCents
+	var avgMicros *broker.PriceMicros
 	if filled > 0 {
 		effective := int64(o.TradePrice)
 		if effective <= 0 {
@@ -518,24 +591,35 @@ func mapOrder(o Order) (broker.RemoteOrder, bool) {
 				v := broker.PriceCents(cents)
 				avg = &v
 			}
+			if micros, err := scaledPriceToMicros(effective, int64(o.PriceDec)); err == nil && micros > 0 {
+				m := broker.PriceMicros(micros)
+				avgMicros = &m
+			}
 		}
 	}
+	orderTime := time.Unix(int64(o.Time), 0).In(beijingLocation)
 	return broker.RemoteOrder{
-		Ref:             broker.OrderRef{ID: strings.TrimSpace(string(o.ID)), Symbol: sym},
-		Symbol:          sym,
-		Side:            side,
-		Qty:             broker.Qty(count),
-		FilledQty:       broker.Qty(filled),
-		LimitPriceCents: limit,
-		AvgPriceCents:   avg,
-		Status:          status,
-		RawStatus:       mxStatusLabel(rawStatus),
-		RejectReason:    reason,
-		OrderTime:       time.Unix(int64(o.Time), 0).In(beijingLocation),
+		Ref:              broker.OrderRef{ID: strings.TrimSpace(string(o.ID)), Symbol: sym},
+		Symbol:           sym,
+		Name:             strings.TrimSpace(string(o.SecName)),
+		Side:             side,
+		Qty:              broker.Qty(count),
+		FilledQty:        broker.Qty(filled),
+		LimitPriceCents:  limit,
+		LimitPriceMicros: limitMicros,
+		AvgPriceCents:    avg,
+		AvgPriceMicros:   avgMicros,
+		Status:           status,
+		RawStatus:        mxStatusLabel(rawStatus),
+		RejectReason:     reason,
+		OrderTime:        orderTime,
+		UpdatedAt:        &orderTime,
 	}, true
 }
 
 func (a *Adapter) Orders(ctx context.Context, q broker.OrderQuery) (broker.OrderList, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	symbolFilter, refSymbol, qErr := validateOrderQuery(q)
 	if qErr != nil {
 		return broker.OrderList{Complete: false}, qErr
@@ -594,6 +678,8 @@ func (a *Adapter) Orders(ctx context.Context, q broker.OrderQuery) (broker.Order
 }
 
 func (a *Adapter) Trades(ctx context.Context, q broker.TradeQuery) (broker.TradeList, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	symbolFilter, refSymbol, qErr := validateTradeQuery(q)
 	if qErr != nil {
 		return broker.TradeList{Complete: false}, qErr
@@ -692,6 +778,8 @@ func validateSubmit(req broker.OrderRequest) (side string, stockCode string, can
 }
 
 func (a *Adapter) Submit(ctx context.Context, req broker.OrderRequest) (broker.SubmitResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	side, stockCode, canonical, vErr := validateSubmit(req)
 	if vErr != nil {
 		return broker.SubmitResult{}, vErr
@@ -770,6 +858,8 @@ func (a *Adapter) resolveCancelCode(ctx context.Context, orderID string, ref bro
 }
 
 func (a *Adapter) Cancel(ctx context.Context, ref broker.OrderRef) (broker.CancelResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	orderID := strings.TrimSpace(ref.ID)
 	if orderID == "" {
 		return broker.CancelResult{}, &broker.BrokerError{Kind: broker.ErrInvalidInput, MaybeSent: false, RawSummary: "Ref.ID required"}

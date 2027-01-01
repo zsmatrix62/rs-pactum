@@ -15,6 +15,9 @@ var (
 func validID(s string) bool           { return idPattern.MatchString(s) }
 func validSymbolSyntax(s Symbol) bool { return symbolPattern.MatchString(string(s)) }
 
+// ValidSymbol reports whether s matches the pactum symbol syntax (000000.SH/SZ/BJ).
+func ValidSymbol(s Symbol) bool { return validSymbolSyntax(s) }
+
 // ParseCreateContract strictly decodes and validates a contract creation request.
 func ParseCreateContract(raw []byte) (Spec, error) {
 	var spec Spec

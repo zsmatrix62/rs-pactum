@@ -49,6 +49,10 @@ func (a *Adapter) Capabilities() broker.Capabilities {
 		OddLotSellAllowed:    true,
 		CancelIsAsync:        true,
 		OrderReportsComplete: true,
+		RichSnapshot:         true,
+		OrderHistory:         true,
+		TradeHistory:         true,
+		Fees:                 true,
 	}
 }
 
@@ -178,16 +182,25 @@ func parsePositionSymbol(code, market string) (broker.Symbol, bool) {
 		return "", false
 	}
 	switch strings.ToUpper(strings.TrimSpace(market)) {
-	case "HA":
+	case "HA", "SH":
 		return broker.Symbol(code + ".SH"), true
-	case "SA":
+	case "SA", "SZ":
 		return broker.Symbol(code + ".SZ"), true
+	case "B", "BJ":
+		return broker.Symbol(code + ".BJ"), true
 	}
 	switch code[0] {
 	case '6':
 		return broker.Symbol(code + ".SH"), true
 	case '0', '3':
 		return broker.Symbol(code + ".SZ"), true
+	case '4', '8':
+		return broker.Symbol(code + ".BJ"), true
+	case '9':
+		if strings.HasPrefix(code, "920") {
+			return broker.Symbol(code + ".BJ"), true
+		}
+		return broker.Symbol(code + ".SH"), true
 	default:
 		return "", false
 	}
@@ -237,11 +250,22 @@ func parsePositionRow(pr PositionRow) (broker.Position, bool) {
 	if sellable > total {
 		sellable = total
 	}
-	return broker.Position{
-		Symbol:      symbol,
-		TotalQty:    broker.Qty(total),
-		SellableQty: broker.Qty(sellable),
-	}, true
+	pos := broker.Position{
+		Symbol:           symbol,
+		Name:             pr.Zqmc.Trim(),
+		TotalQty:         broker.Qty(total),
+		SellableQty:      broker.Qty(sellable),
+		MarketValueCents: optionalCents(pr.Zxsz.Trim()),
+		LastPriceMicros:  optionalMicros(pr.Zxjg.Trim()),
+		PositionPnLCents: optionalCents(pr.Ckyk.Trim()),
+		TodayPnLCents:    optionalCents(pr.Dryk.Trim()),
+	}
+	costRaw := pr.Cbjg.Trim()
+	if costRaw == "" {
+		costRaw = pr.Ckcbj.Trim()
+	}
+	pos.CostPriceMicros = optionalMicros(costRaw)
+	return pos, true
 }
 
 func (a *Adapter) Snapshot(ctx context.Context) (broker.AccountSnapshot, error) {
@@ -267,6 +291,10 @@ func (a *Adapter) Snapshot(ctx context.Context) (broker.AccountSnapshot, error) 
 		return broker.AccountSnapshot{}, brokerError(decodeError("negative available cash Kyzj"), false)
 	}
 	positions := make([]broker.Position, 0, len(asset.Positions))
+	var floatingSum int64
+	floatingComplete := len(asset.Positions) > 0
+	var marketSum int64
+	marketComplete := len(asset.Positions) > 0
 	for _, raw := range asset.Positions {
 		var pr PositionRow
 		if err := json.Unmarshal(raw, &pr); err != nil {
@@ -276,21 +304,79 @@ func (a *Adapter) Snapshot(ctx context.Context) (broker.AccountSnapshot, error) 
 		if !ok {
 			return broker.AccountSnapshot{}, brokerError(decodeError("invalid or incomplete position row"), false)
 		}
+		if pos.PositionPnLCents != nil {
+			floatingSum += *pos.PositionPnLCents
+		} else {
+			floatingComplete = false
+		}
+		if pos.MarketValueCents != nil {
+			marketSum += *pos.MarketValueCents
+		} else {
+			marketComplete = false
+		}
 		positions = append(positions, pos)
 	}
+	totalAssets := optionalCents(asset.RMBZzc.Trim())
+	if totalAssets == nil {
+		totalAssets = optionalCents(asset.Zzc.Trim())
+	}
+	marketValue := optionalCents(asset.TotalSecMkval.Trim())
+	if marketValue == nil && marketComplete {
+		v := marketSum
+		marketValue = &v
+	}
+	todayPnL := optionalCents(asset.Dryk.Trim())
+	var floatingPnL *int64
+	if floatingComplete {
+		v := floatingSum
+		floatingPnL = &v
+	} else if v := optionalCents(asset.Ljyk.Trim()); v != nil {
+		floatingPnL = v
+	}
 	return broker.AccountSnapshot{
-		CashCents:  cash,
-		Positions:  positions,
-		ObservedAt: a.now(),
+		CashCents:        cash,
+		TotalAssetsCents: totalAssets,
+		MarketValueCents: marketValue,
+		TodayPnLCents:    todayPnL,
+		FloatingPnLCents: floatingPnL,
+		Positions:        positions,
+		ObservedAt:       a.now(),
 	}, nil
+}
+
+// historyQueryMaxRows is the upstream per-request row cap for history endpoints.
+const historyQueryMaxRows = 999
+
+// maxHistoryRequests bounds recursive range splitting so a misbehaving upstream
+// cannot exceed the route timeout.
+const maxHistoryRequests = 48
+
+func splitHistoryRange(startRaw, endRaw string) (historyWindow, historyWindow, bool) {
+	start, ok1 := parseYMD(startRaw)
+	end, ok2 := parseYMD(endRaw)
+	if !ok1 || !ok2 || ymdCompare(start, end) >= 0 {
+		return historyWindow{}, historyWindow{}, false
+	}
+	st := time.Date(start.y, time.Month(start.m), start.d, 0, 0, 0, 0, time.UTC)
+	en := time.Date(end.y, time.Month(end.m), end.d, 0, 0, 0, 0, time.UTC)
+	days := int(en.Sub(st)/(24*time.Hour)) + 1
+	if days < 2 {
+		return historyWindow{}, historyWindow{}, false
+	}
+	half := days / 2
+	mid := st.AddDate(0, 0, half-1)
+	older := historyWindow{start: startRaw, end: formatYMD(ymd{y: mid.Year(), m: int(mid.Month()), d: mid.Day()})}
+	after := mid.AddDate(0, 0, 1)
+	newer := historyWindow{start: formatYMD(ymd{y: after.Year(), m: int(after.Month()), d: after.Day()}), end: endRaw}
+	return newer, older, true
 }
 
 func normalizeLimit(limit int) int {
 	if limit <= 0 {
 		return 100
 	}
-	if limit > 1000 {
-		return 1000
+	if limit > 10000 {
+		return 10000
 	}
 	return limit
 }
@@ -317,44 +403,106 @@ func deriveSymbol(code, market string) (broker.Symbol, bool) {
 		return "", false
 	}
 	switch strings.ToUpper(strings.TrimSpace(market)) {
-	case "HA":
+	case "HA", "SH":
 		return broker.Symbol(code + ".SH"), true
-	case "SA":
+	case "SA", "SZ":
 		return broker.Symbol(code + ".SZ"), true
+	case "B", "BJ":
+		return broker.Symbol(code + ".BJ"), true
 	}
 	switch code[0] {
 	case '6':
 		return broker.Symbol(code + ".SH"), true
 	case '0', '3':
 		return broker.Symbol(code + ".SZ"), true
+	case '4', '8':
+		return broker.Symbol(code + ".BJ"), true
+	case '9':
+		if strings.HasPrefix(code, "920") {
+			return broker.Symbol(code + ".BJ"), true
+		}
+		return broker.Symbol(code + ".SH"), true
 	default:
 		return "", false
 	}
 }
 
-func parseSide(row OrderRow) (broker.Side, bool) {
-	raw := strings.ToUpper(strings.TrimSpace(string(row.Mmlb)))
-	if raw == "" {
-		raw = strings.ToUpper(strings.TrimSpace(string(row.MmlbBS)))
+func sideFromRaw(raw string) (broker.Side, bool) {
+	r := strings.ToUpper(strings.TrimSpace(raw))
+	switch r {
+	case "B":
+		return broker.SideBuy, true
+	case "S":
+		return broker.SideSell, true
 	}
-	if raw != "" {
-		switch raw {
-		case "B":
+	if len(r) <= 2 {
+		if strings.HasSuffix(r, "B") {
 			return broker.SideBuy, true
-		case "S":
+		}
+		if strings.HasSuffix(r, "S") {
 			return broker.SideSell, true
-		default:
-			return "", false
 		}
 	}
-	mmsm := row.Mmsm.Trim()
-	if strings.Contains(mmsm, "买") {
+	return "", false
+}
+
+func sideFromDesc(desc string) (broker.Side, bool) {
+	if strings.Contains(desc, "买") {
 		return broker.SideBuy, true
 	}
-	if strings.Contains(mmsm, "卖") {
+	if strings.Contains(desc, "卖") {
 		return broker.SideSell, true
 	}
 	return "", false
+}
+
+func parseSide(row OrderRow) (broker.Side, bool) {
+	for _, raw := range []string{string(row.MmlbBS), string(row.Mmlb)} {
+		if side, ok := sideFromRaw(raw); ok {
+			return side, true
+		}
+	}
+	if side, ok := sideFromDesc(row.Mmsm.Trim()); ok {
+		return side, true
+	}
+	return "", false
+}
+
+func parseTradeSide(row TradeRow) (broker.Side, bool) {
+	for _, raw := range []string{string(row.MmlbBS), string(row.Mmlb)} {
+		if side, ok := sideFromRaw(raw); ok {
+			return side, true
+		}
+	}
+	if side, ok := sideFromDesc(row.Mmsm.Trim()); ok {
+		return side, true
+	}
+	return "", false
+}
+
+func optionalCents(raw string) *int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	v, ok := ParseDecimalCents(s)
+	if !ok {
+		return nil
+	}
+	return &v
+}
+
+func optionalMicros(raw string) *broker.PriceMicros {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	v, ok := ParseDecimalMicros(s)
+	if !ok {
+		return nil
+	}
+	p := broker.PriceMicros(v)
+	return &p
 }
 
 func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
@@ -380,7 +528,9 @@ func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
 	}
 	side, ok := parseSide(row)
 	if !ok {
-		return broker.RemoteOrder{}, false
+		// Non-trading broker records (e.g. designated-trading orders) have no
+		// buy/sell side; keep them visible with side=other.
+		side = broker.SideOther
 	}
 	code := row.Zqdm.Trim()
 	if code == "" {
@@ -411,6 +561,7 @@ func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
 		}
 	}
 	var avgPrice *broker.PriceCents
+	var avgMicros *broker.PriceMicros
 	if raw := row.Cjjg.Trim(); raw != "" {
 		cents, ok := ParseDecimalCents(raw)
 		if !ok {
@@ -419,16 +570,33 @@ func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
 		if cents > 0 {
 			v := broker.PriceCents(cents)
 			avgPrice = &v
+			if micros, ok := ParseDecimalMicros(raw); ok && micros > 0 {
+				m := broker.PriceMicros(micros)
+				avgMicros = &m
+			}
 		}
 	}
 	var limitPrice *broker.PriceCents
+	var limitMicros *broker.PriceMicros
 	if raw := row.Wtjg.Trim(); raw != "" {
 		cents, ok := ParseDecimalCents(raw)
-		if !ok || cents <= 0 {
+		if !ok {
 			return broker.RemoteOrder{}, false
 		}
-		v := broker.PriceCents(cents)
-		limitPrice = &v
+		if cents > 0 {
+			v := broker.PriceCents(cents)
+			limitPrice = &v
+			if micros, ok := ParseDecimalMicros(raw); ok && micros > 0 {
+				m := broker.PriceMicros(micros)
+				limitMicros = &m
+			}
+		}
+	}
+	updatedAt := orderTime
+	if raw := row.Wtsj2.Trim(); raw != "" && raw != clock {
+		if t, ok := parseMarketTime(orderDate, raw); ok && t.After(updatedAt) {
+			updatedAt = t
+		}
 	}
 	return broker.RemoteOrder{
 		Ref: broker.OrderRef{
@@ -437,17 +605,73 @@ func remoteOrderFromRow(row OrderRow) (broker.RemoteOrder, bool) {
 			Date:    orderDate,
 			Symbol:  symbol,
 		},
-		Symbol:          symbol,
-		Side:            side,
-		Qty:             broker.Qty(qty),
-		FilledQty:       broker.Qty(filled),
-		LimitPriceCents: limitPrice,
-		AvgPriceCents:   avgPrice,
-		Status:          status,
-		RawStatus:       rawStatus,
-		RejectReason:    rejectReason,
-		OrderTime:       orderTime,
+		Symbol:           symbol,
+		Name:             row.Zqmc.Trim(),
+		Side:             side,
+		Qty:              broker.Qty(qty),
+		FilledQty:        broker.Qty(filled),
+		LimitPriceCents:  limitPrice,
+		LimitPriceMicros: limitMicros,
+		AvgPriceCents:    avgPrice,
+		AvgPriceMicros:   avgMicros,
+		Status:           status,
+		RawStatus:        rawStatus,
+		RejectReason:     rejectReason,
+		OrderTime:        orderTime,
+		UpdatedAt:        &updatedAt,
 	}, true
+}
+
+func parseTradeFees(row TradeRow) *broker.FillFees {
+	commission, okC := parseOptionalFee(row.Sxf)
+	stamp, okS := parseOptionalFee(row.Yhs)
+	transfer, okT := parseOptionalFee(row.Ghf)
+	if !okC || !okS || !okT {
+		return nil
+	}
+	var other *int64
+	otherRawPresent := false
+	var otherSum int64
+	otherFields := []StringLike{row.Jygf, row.Zgf, row.Jsf, row.Qsf, row.Qtfy}
+	if strings.TrimSpace(string(row.Qtfy)) == "" {
+		otherFields[4] = row.Qtf
+	}
+	for _, f := range otherFields {
+		raw := strings.TrimSpace(string(f))
+		if raw == "" {
+			continue
+		}
+		v, ok := ParseDecimalCents(raw)
+		if !ok {
+			return nil
+		}
+		otherRawPresent = true
+		otherSum += v
+	}
+	if otherRawPresent {
+		other = &otherSum
+	}
+	if commission == nil && stamp == nil && transfer == nil && other == nil {
+		return nil
+	}
+	fees := &broker.FillFees{CommissionCents: commission, StampTaxCents: stamp, TransferFeeCents: transfer, OtherFeeCents: other}
+	if commission != nil && stamp != nil && transfer != nil && other != nil {
+		total := *commission + *stamp + *transfer + *other
+		fees.TotalCents = &total
+	}
+	return fees
+}
+
+func parseOptionalFee(v StringLike) (*int64, bool) {
+	raw := strings.TrimSpace(string(v))
+	if raw == "" {
+		return nil, true
+	}
+	parsed, ok := ParseDecimalCents(raw)
+	if !ok {
+		return nil, false
+	}
+	return &parsed, true
 }
 
 func remoteFillFromRow(row TradeRow) (broker.RemoteFill, bool) {
@@ -456,16 +680,14 @@ func remoteFillFromRow(row TradeRow) (broker.RemoteFill, bool) {
 		return broker.RemoteFill{}, false
 	}
 	cjbh := row.Cjbh.Trim()
-	if cjbh == "" {
+	tradeDate, ok := NormalizeDate(row.Cjrq.Trim())
+	if !ok {
 		return broker.RemoteFill{}, false
 	}
 	orderDate, ok := NormalizeDate(row.Wtrq.Trim())
 	if !ok {
-		return broker.RemoteFill{}, false
-	}
-	tradeDate, ok := NormalizeDate(row.Cjrq.Trim())
-	if !ok {
-		return broker.RemoteFill{}, false
+		// History trades omit Wtrq; A-share orders execute on their trade date.
+		orderDate = tradeDate
 	}
 	clock := row.Cjsj.Trim()
 	if clock == "" {
@@ -486,6 +708,10 @@ func remoteFillFromRow(row TradeRow) (broker.RemoteFill, bool) {
 	if !ok || price <= 0 {
 		return broker.RemoteFill{}, false
 	}
+	priceMicros, ok := ParseDecimalMicros(priceRaw)
+	if !ok || priceMicros <= 0 {
+		return broker.RemoteFill{}, false
+	}
 	qtyRaw := row.Cjsl.Trim()
 	if qtyRaw == "" {
 		return broker.RemoteFill{}, false
@@ -502,6 +728,26 @@ func remoteFillFromRow(row TradeRow) (broker.RemoteFill, bool) {
 	if !ok {
 		return broker.RemoteFill{}, false
 	}
+	tradeID := cjbh
+	if tradeID == "" {
+		if xh := row.Cjxh.Trim(); xh != "" {
+			tradeID = "~" + orderDate + "_" + wtbh + "_" + xh
+		} else {
+			tradeID = fmt.Sprintf("~%s_%s_%s_%s_%s", orderDate, wtbh, clock, qtyRaw, priceRaw)
+		}
+	}
+	var amount *int64
+	if raw := row.Cjje.Trim(); raw != "" {
+		v, ok := ParseDecimalCents(raw)
+		if !ok {
+			return broker.RemoteFill{}, false
+		}
+		amount = &v
+	}
+	side, ok := parseTradeSide(row)
+	if !ok {
+		side = broker.SideOther
+	}
 	return broker.RemoteFill{
 		Ref: broker.OrderRef{
 			ID:      orderDate + "_" + wtbh,
@@ -509,10 +755,17 @@ func remoteFillFromRow(row TradeRow) (broker.RemoteFill, bool) {
 			Date:    orderDate,
 			Symbol:  symbol,
 		},
-		TradeID:    cjbh,
-		PriceCents: broker.PriceCents(price),
-		Qty:        broker.Qty(qty),
-		TradedAt:   tradedAt,
+		TradeID:       tradeID,
+		BrokerTradeNo: cjbh,
+		Symbol:        symbol,
+		Name:          row.Zqmc.Trim(),
+		Side:          side,
+		PriceCents:    broker.PriceCents(price),
+		PriceMicros:   broker.PriceMicros(priceMicros),
+		Qty:           broker.Qty(qty),
+		AmountCents:   amount,
+		TradedAt:      tradedAt,
+		Fees:          parseTradeFees(row),
 	}, true
 }
 
@@ -627,27 +880,34 @@ func (a *Adapter) queryHistoryOrders(ctx context.Context, q broker.OrderQuery, l
 	items := make([]broker.RemoteOrder, 0)
 	seen := make(map[string]struct{})
 	complete := true
-	for _, w := range windows {
-		remaining := limit - len(items)
-		if remaining <= 0 {
+	requests := 0
+	var fetch func(startRaw, endRaw string) error
+	fetch = func(startRaw, endRaw string) error {
+		if len(items) >= limit {
 			complete = false
-			break
+			return nil
 		}
-		resp, err := a.client.QueryHistoryOrders(ctx, int64(remaining), w.start, w.end)
+		if requests >= maxHistoryRequests {
+			complete = false
+			return nil
+		}
+		remaining := limit - len(items)
+		want := remaining
+		if want > historyQueryMaxRows {
+			want = historyQueryMaxRows
+		}
+		requests++
+		resp, err := a.client.QueryHistoryOrders(ctx, int64(want), startRaw, endRaw)
 		if err != nil {
-			return broker.OrderList{}, brokerError(err, false)
+			return brokerError(err, false)
 		}
 		if !resp.DataPresent {
-			return broker.OrderList{}, brokerError(decodeError("history orders response missing Data"), false)
+			return brokerError(decodeError("history orders response missing Data"), false)
 		}
 		rawCount := len(resp.Data)
-		if resp.Count != nil && resp.Count.Valid && resp.Count.Value > int64(rawCount) {
-			complete = false
-		}
-		capped := rawCount >= remaining
-		if capped {
-			complete = false
-		}
+		countTruncated := resp.Count != nil && resp.Count.Valid && resp.Count.Value > int64(rawCount)
+		limitReached := rawCount >= want && want == remaining
+		capTruncated := rawCount >= want && want < remaining
 		reachedLimit := false
 		for _, raw := range resp.Data {
 			var row OrderRow
@@ -678,8 +938,36 @@ func (a *Adapter) queryHistoryOrders(ctx context.Context, q broker.OrderQuery, l
 				break
 			}
 		}
-		if capped || reachedLimit {
+		if reachedLimit {
+			return nil
+		}
+		if countTruncated || capTruncated {
+			if !limitReached {
+				if newer, older, ok := splitHistoryRange(startRaw, endRaw); ok {
+					if err := fetch(newer.start, newer.end); err != nil {
+						return err
+					}
+					if len(items) >= limit {
+						complete = false
+						return nil
+					}
+					return fetch(older.start, older.end)
+				}
+			}
+			complete = false
+		} else if limitReached {
+			complete = false
+		}
+		return nil
+	}
+	for _, w := range windows {
+		remaining := limit - len(items)
+		if remaining <= 0 {
+			complete = false
 			break
+		}
+		if err := fetch(w.start, w.end); err != nil {
+			return broker.OrderList{}, err
 		}
 	}
 	if len(items) > limit {
@@ -753,27 +1041,34 @@ func (a *Adapter) queryHistoryTrades(ctx context.Context, q broker.TradeQuery, l
 	items := make([]broker.RemoteFill, 0)
 	seen := make(map[string]struct{})
 	complete := true
-	for _, w := range windows {
-		remaining := limit - len(items)
-		if remaining <= 0 {
+	requests := 0
+	var fetch func(startRaw, endRaw string) error
+	fetch = func(startRaw, endRaw string) error {
+		if len(items) >= limit {
 			complete = false
-			break
+			return nil
 		}
-		resp, err := a.client.QueryHistoryTrades(ctx, int64(remaining), w.start, w.end)
+		if requests >= maxHistoryRequests {
+			complete = false
+			return nil
+		}
+		remaining := limit - len(items)
+		want := remaining
+		if want > historyQueryMaxRows {
+			want = historyQueryMaxRows
+		}
+		requests++
+		resp, err := a.client.QueryHistoryTrades(ctx, int64(want), startRaw, endRaw)
 		if err != nil {
-			return broker.TradeList{}, brokerError(err, false)
+			return brokerError(err, false)
 		}
 		if !resp.DataPresent {
-			return broker.TradeList{}, &broker.BrokerError{Kind: broker.ErrDecode, MaybeSent: false, RawSummary: "history trades response missing Data"}
+			return &broker.BrokerError{Kind: broker.ErrDecode, MaybeSent: false, RawSummary: "history trades response missing Data"}
 		}
 		rawCount := len(resp.Data)
-		if resp.Count != nil && resp.Count.Valid && resp.Count.Value > int64(rawCount) {
-			complete = false
-		}
-		capped := rawCount >= remaining
-		if capped {
-			complete = false
-		}
+		countTruncated := resp.Count != nil && resp.Count.Valid && resp.Count.Value > int64(rawCount)
+		limitReached := rawCount >= want && want == remaining
+		capTruncated := rawCount >= want && want < remaining
 		reachedLimit := false
 		for _, raw := range resp.Data {
 			var row TradeRow
@@ -801,8 +1096,36 @@ func (a *Adapter) queryHistoryTrades(ctx context.Context, q broker.TradeQuery, l
 				break
 			}
 		}
-		if capped || reachedLimit {
+		if reachedLimit {
+			return nil
+		}
+		if countTruncated || capTruncated {
+			if !limitReached {
+				if newer, older, ok := splitHistoryRange(startRaw, endRaw); ok {
+					if err := fetch(newer.start, newer.end); err != nil {
+						return err
+					}
+					if len(items) >= limit {
+						complete = false
+						return nil
+					}
+					return fetch(older.start, older.end)
+				}
+			}
+			complete = false
+		} else if limitReached {
+			complete = false
+		}
+		return nil
+	}
+	for _, w := range windows {
+		remaining := limit - len(items)
+		if remaining <= 0 {
+			complete = false
 			break
+		}
+		if err := fetch(w.start, w.end); err != nil {
+			return broker.TradeList{}, err
 		}
 	}
 	if len(items) > limit {

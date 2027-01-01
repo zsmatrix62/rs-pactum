@@ -94,3 +94,12 @@ internal/api/
 
 - `httptest` + 真实 handler + 真 MySQL 测试库 + `broker/fake`/`market/fake`/假 Clock：端点契约表驱动（DTO 字段、null、`+08:00`、元/分精度、空数组 `[]`）；错误码/安全文案快照；幂等并发（双连接同 client_contract_id/signal_id/方向占用；**双契约同账户并发校验-提交无锁空窗**）；游标边界/无 after 无竞态/未知 query 400/越权过滤 404；限流/登录预算/429 `Retry-After`（向上取整）/events 独立桶/登录桶/429 来源；healthz/readyz 免鉴权与路由级超时豁免；开户 201/200/409/422/429/503 及**并发首次开户同身份串行**；信号 200 领域回执（含 rejected/queued，重复非 result 值）/无 409；controls 空体不带 Content-Type、200/409/503；慢 fake broker 提交超时/请求取消不中断提交（WithoutCancel）→ unknown+100 事件/订单查询可读；readyz 在离线账户重试时不阻塞、优雅关闭在途请求/DB 最后关闭；canary 哨兵断言响应/日志/审计无凭据/Authorization/密文；`-race`。
 - 严格 JSON：顶层非对象、未知字段（顶层/嵌套判别式）、字段名大小写错误、类型不符、null/缺失、重复键（仅同对象）、尾随数据、深度/token 上限、空体、>1MiB→413、非 JSON Content-Type→415、405 Allow；`FuzzDecodeStrict`（重复键/深嵌套/大数/不 panic/错误含路径）。
+
+## Gate P 只读路由（2027-01 增补）
+
+- 新增路由：`GET /v1/accounts/{account_key}/snapshot|orders|trades|stats`，handler 与 DTO 在 `internal/api/gatep.go`，业务编排与 FIFO 统计在 `internal/portfolio`。
+- 只读不触发登录：`account.BrokerForRead` 仅使用当前在线会话，离线返回 `AccountOfflineError`（映射 503），不会调用 `Login` 或消耗登录预算；只读调用不持账户锁以免阻塞盯单与下单。并发安全由适配器保证：EMTL client 内部锁保护会话状态，妙想 Adapter 用互斥锁串行化公开方法（含缓存/委托码表/限频状态）。
+- 快照按账户内存缓存 3 秒（`portfolio.Service` 使用注入时钟），委托/成交/统计每次实时查询；订单关联 `pctm_orders.broker_order_id`/`broker_order_no+date` 归属 `contract_id`（外部委托为 null）。
+- 错误映射新增：`CAPABILITY_UNSUPPORTED`(501)、`BROKER_DATA_INCOMPLETE`(503)、`portfolio.ErrCalendarUnavailable`→`CALENDAR_UNAVAILABLE`(503)；游标复用 `store.ErrInvalidCursor`→400。
+- 路由沿用默认 15s 超时；统计接口受 `range`（1–500 或 all）与交易日历约束，历史窗口由适配器递归补齐并受最大请求数保护。
+- 测试：`internal/portfolio/stats_test.go`（FIFO/区间/回撤/费用缺失）、`service_test.go`（关联与游标）、`internal/api/gatep_integration_test.go`（真实 MySQL + fake broker 全流程、缓存、分页、越权、校验、妙想 501）。
