@@ -49,8 +49,9 @@ func TestSignalRejectsNonTradingDay(t *testing.T) {
 	sat := time.Date(2027, 1, 2, 10, 0, 0, 0, market.BeijingLocation())
 	e := newEnv(t, sat)
 	ctx := context.Background()
+	friday := time.Date(2027, 1, 1, 0, 0, 0, 0, market.BeijingLocation())
 	monday := time.Date(2027, 1, 4, 0, 0, 0, 0, market.BeijingLocation())
-	e.mf.SetCalendar([]time.Time{monday}, nil)
+	e.mf.SetCalendar([]time.Time{friday, monday}, nil)
 	if err := e.eng.RefreshCalendar(ctx); err != nil {
 		t.Fatal(err)
 	}

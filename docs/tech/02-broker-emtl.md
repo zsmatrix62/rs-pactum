@@ -27,7 +27,7 @@
 
 ## 核心类型与函数
 
-- `Client`：`New(Config)`、`Login(ctx,user,pass)`、`LoginWithDuration(ctx,user,pass,min)`、`LoginWithEnv(ctx)`、`CheckSession(ctx)`、`Query(ctx,Tag,Form)`、`QueryRaw`、`QueryPositions`、`QueryOrders`、`QueryTrades`、`QueryAssetAndPosition`、`QueryCreditAssetAndPosition`、`UnifiedAssetsAndPositions`、`QueryHistoryOrders/Trades`、`QueryFundsFlow`、`CreateOrder/CreateOrderOutcome`、`CancelOrder/CancelOrderOutcome`、`ValidateKey`、`Username`；低层逻辑与 `emtl-rs` 同名函数对齐（含 `query_something_with_retry`/`re_login`/epoch 单飞），适配器与 account 均复用该重试语义。
+- `Client`：`New(Config)`、`Login(ctx,user,pass)`、`LoginWithDuration(ctx,user,pass,min)`、`LoginWithEnv(ctx)`、`CheckSession(ctx)`、`Query(ctx,Tag,Form)`、`QueryRaw`、`QueryPositions`、`QueryOrders`、`QueryTrades`、`QueryAssetAndPosition`、`QueryCreditAssetAndPosition`、`UnifiedAssetsAndPositions`、`QueryHistoryOrders/Trades`、`QueryFundsFlow`、`CreateOrder/CreateOrderOutcome`、`CancelOrder/CancelOrderOutcome`、`ValidateKey`、`Username`；低层逻辑与 `emtl-rs` 同名函数对齐（含 `query_something_with_retry`/`re_login`/epoch 单飞）。**适配器禁用客户端自动重登**：`Adapter` 的查询/下单路径在 `Status:-2` 时返回 `SessionExpired, MaybeSent=false`，由 `account.WithBroker` 在账户锁内按登录预算/冷却/硬锁单飞重登后重试一次；独立 raw `Client` 仍保留 `query_something_with_retry` 语义。
 - `FormData`：有序 `[]Field`（提交顺序固定），保留默认表单 `qqhs=100&dwc=`、历史表单 `qqhs/dwc/st/et`。
 - `OrderOutcome`（`emtl-rs` 规则）：成功仅认 `Status==0` 或 `retcode==0`（`Errcode` 不参与 outcome 判定，`check_resp` 仅处理 `Status:-1/-2`）；`Wtrq/Wtbh` 只接受 JSON 字符串（数字/null 忽略、不 trim），`Data` 为空/非数组时回退顶层字段；`DateConfirmed = Wtrq 存在`（空串也算已确认），`OrderID = Wtrq_Wtbh` 仅两者非空时拼接；`Message` 仅取 `error`（字符串原文，非字符串取紧凑 JSON），无 `error` 时成功/失败默认文案；失败时仍提取字段。
   - **错误分类**：下单/查询先走 `check_resp`；`Status:-1` 直接成为 `Api` 错误（`BrokerAPI`，`MaybeSent=true`），`Status:-2` 走会话重登/过期；无 `Status` 且 `retcode:-1` 或两者都缺失时 `OrderOutcome.Success=false` → `SubmitResult.Rejected`（不重试、不置 unknown）；`Errcode` 不参与成功/失败判定。
@@ -40,9 +40,9 @@
 - 登录流程与 `emtl-rs` 对齐：验证码图 → OCR → POST `/Login/Authentication?validatekey=`（`userId`、RSA base64 密码、`randNumber`、`identifyCode`、`duration=180`、`authCode=""`、`type="Z"`、`secInfo=""` 等表单 + 头）→ GET `/Trade/Buy` 提取 `em_validatekey`；空/空白 `validate_key` 判失败。请求头 `Host=jywg.18.cn`、`Origin=https://jywg.18.cn`、`Referer=https://jywg.18.cn/Login?el=1&clear=&returl=%2fTrade%2fBuy`（即使 base_url 重定向/测试也不变）。用户名/密码为空时分别回落到 `EM_USERNAME`/`EM_PASSWORD`；表单/凭据前 trim。2027-01-01 已实测该端点 + `duration=180` 实盘登录成功。
 - 登录重试（`emtl-rs`）：单次 Login 最多 `max_captcha_attempts` 次（默认 8，可配置）；`account` 通过 `LoginRequest.MaxAttempts` 截断为实际循环上限（1..8，按剩余 N/M 预算）。**仅 `LoginFailed` 重试**：登录 POST 返回 `Status:-1`（数字/字符串）或 HTTP 非 200（`Api` 在 login_once 内转 `LoginFailed`）或成功响应但缺/空 `validate_key`；每次失败（含最后一次）后 sleep 300ms。验证码 GET 网络/HTTP/API 错误、solver 错误、登录 POST `Status:-2`、`GET /Trade/Buy` 错误、`Transport` 均立即返回不重试。solver 输出原样提交（不做 4-6 位字符/长度预校验）；内置 Go OCR 仅自身校验图片尺寸/格式并在非法时返回 `ErrTransient`。
 - **`LoginFailed` 归类**：上游验证码错与密码错返回同一报文，**无法区分、不靠文案分类**；`LoginFailed` 统一映射为 `CaptchaFailed`（可退避重试）。`AuthFailed` 仅用于本地凭据缺失/非法等可明确判定情形；**所有真实发往券商的登录 POST 尝试**共享 `account` 的全局身份失败预算（见 `06-security.md`）：达 N 进入指数冷却，达硬上限 M 停止自动重试、置 `offline_reason=auth_failed` 并持久化硬锁，需下游重开更新凭据；适配器通过 **`LoginAttempts` 回报实际提交 POST 次数**。solver/验证码 GET 失败且未提交 POST 不产生真实尝试，不计预算；solver `ErrTransient` 走 `CaptchaUnavailable`/`solver_unavailable` 暂态退避，不得写成 `auth_failed` 或 `config_error`（未配置除外）。
-- 会话：登录表单 `duration=180`；客户端不本地计时过期；`Status=-2`（会话过期）由客户端 `query_something_with_retry` 按 `emtl-rs` 在锁内单飞重登（`re_login` 使用内存凭据，epoch 判断并发）并重试一次；第二次仍 `-2` 返回 `SessionExpired, MaybeSent=false`；**仅在确认重登（有内存凭据且 epoch 未变化）时清空 `validate_key`**；`Transport`/`Decode`/HTTP 非 200 不判会话失效、不删会话、不重发；`account` 在账户锁内对最终 `SessionExpired` 仍可单飞 `LoginWithDuration(180)` 后重试一次（下单同样最多重发一次，因 `-2` 明确未受理）。
+- 会话：登录表单 `duration=180`；客户端不本地计时过期；**适配器路径禁用客户端自动重登**，`Status=-2` 由适配器返回 `SessionExpired, MaybeSent=false`，`account.WithBroker` 在账户锁内单飞重登（计入同一全局身份失败预算/冷却/硬锁）后重试一次（下单同样最多重发一次，因 `-2` 明确未受理）。独立 raw `Client` 的 `query_something_with_retry` 仍保留 `re_login`/epoch 单飞语义；`Transport`/`Decode`/HTTP 非 200 不判会话失效、不删会话、不重发。
 - `CheckSession`：执行一次未自动重登的 `query_something(Tag::QueryAssetAndPos, None)`（资产持仓查询，会走 `check_resp`）；仅 `SessionExpired` 视为过期；非 JSON 的 200 响应按 `emtl-rs` 视为成功；`Transport`/`Api` 返回错误、保留会话。
-- **主动续期**：`account` 通过 `clock` 定时调用 `Renew`（默认间隔 2 小时 / 7200s，可配置，早于 180 分钟会话）；`Renew` 调 `CheckSession`，仅 `SessionExpired` 时用内存凭据走同一锁内 `re_login`（`LoginWithDuration(180)`，受 `RenewRequest.MaxAttempts` 截断）；续期失败按账号错误处理（网络失败不判失效、不删会话、退避重试）；续期与业务调用都在 account 账户锁/单飞内，并受同一登录失败预算约束。
+- **主动续期**：`cmd/pactum` 按 `engine.renew_interval`（默认 2 小时 / 7200s，早于 180 分钟会话）定时调用 `account.RenewAccount`，在账户锁内单飞执行；`Renew` 调 `CheckSession`，仅 `SessionExpired` 时用内存凭据走锁内 `re_login`（`LoginWithDuration(180)`，受 `RenewRequest.MaxAttempts` 截断）；续期失败按账号错误处理（网络失败不判失效、不删会话、退避重试）；续期与业务调用受同一登录失败预算/冷却/硬锁约束。
 - **OCR**：`CaptchaSolver.Solve(ctx, image []byte) (string, error)`；solver 错误立即中止登录；`FixedCodeSolver` 供测试/固定码（`EMTL_CAPTCHA_CODE` 作为默认 solver），`UnavailableSolver` 返回 `ErrUnavailable`；内置实现为进程内纯 Go OCR（`internal/broker/emtl/ocr`，嵌入裁剪模型，`ocr.mode=internal` 启用），不依赖 sidecar/CGO/ONNX Runtime；详细实现见 `10-ocr.md`。
 
 ## 适配器映射（`broker.Broker`）
@@ -56,7 +56,7 @@
 | `Orders` | 当日 `QueryOrders`；区间 `QueryHistoryOrders` | 见「查询与截断」 |
 | `Trades` | `QueryTrades` / `QueryHistoryTrades` | `Cjbh`→`TradeID`；`Cjjg`（回退 `Wtjg`）→`PriceCents`；`Cjsl`→`Qty`；`Cjrq + Cjsj`（缺回退 `Cjsj2`，北京）→`TradedAt` |
 | `Submit` | `CreateOrderOutcome`（原始函数） | `Side`→`B/S`；`symbol` 映射见`ParseSymbol`；`PriceCents`→元字符串；`Qty`→`amount` |
-| `Cancel` | `CancelOrderOutcome` | `OrderRef` 需 `ShortID+Date` 或可解析的 `ID=Wtrq_Wtbh`（两者都有须一致）；否则 `InvalidInput, MaybeSent=false`；`order_str = Date + "_" + ShortID` |
+| `Cancel` | `CancelOrderOutcome` | `OrderRef` 需 `ShortID+Date` 或可解析的 `ID=Wtrq_Wtbh`（两者都有须一致）；`Date` 兼容 `YYYY-MM-DD`/`YYYYMMDD` 并归一化后校验；否则 `InvalidInput, MaybeSent=false`；`order_str = YYYYMMDD + "_" + ShortID` |
 
 ### 委托号、结果与状态
 

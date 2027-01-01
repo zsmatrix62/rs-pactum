@@ -350,24 +350,48 @@ func (s *Store) Dequeue(ctx context.Context, callerID contract.CallerID, contrac
 	return out, nil
 }
 
-func (s *Store) ListQueuedContractIDs(ctx context.Context, limit int) ([]contract.ContractID, error) {
+type QueuedContractRef struct {
+	ContractID contract.ContractID
+	QueueSeq   uint64
+}
+
+// ListQueuedContractRefs returns active contracts with queued signals in a
+// deterministic keyset order (MIN(queue_seq), contract_id) for pagination.
+func (s *Store) ListQueuedContractRefs(ctx context.Context, afterSeq uint64, afterContractID contract.ContractID, limit int) ([]QueuedContractRef, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT contract_id FROM pctm_signals WHERE queue_status='queued' LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT s.contract_id, MIN(s.queue_seq) FROM pctm_signals s JOIN pctm_contracts c ON c.contract_id=s.contract_id
+ WHERE s.queue_status='queued' AND c.status='active'
+ GROUP BY s.contract_id
+ HAVING MIN(s.queue_seq) > ? OR (MIN(s.queue_seq) = ? AND s.contract_id > ?)
+ ORDER BY MIN(s.queue_seq), s.contract_id LIMIT ?`, afterSeq, afterSeq, string(afterContractID), limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []contract.ContractID
+	var out []QueuedContractRef
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var seq uint64
+		if err := rows.Scan(&id, &seq); err != nil {
 			return nil, err
 		}
-		out = append(out, contract.ContractID(id))
+		out = append(out, QueuedContractRef{ContractID: contract.ContractID(id), QueueSeq: seq})
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListQueuedContractIDs(ctx context.Context, limit int) ([]contract.ContractID, error) {
+	refs, err := s.ListQueuedContractRefs(ctx, 0, "", limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]contract.ContractID, 0, len(refs))
+	for _, r := range refs {
+		out = append(out, r.ContractID)
+	}
+	return out, nil
 }
 
 func (s *Store) QueuedCount(ctx context.Context, contractID contract.ContractID) (int64, error) {

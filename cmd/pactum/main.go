@@ -21,6 +21,7 @@ import (
 
 	"github.com/zsmatrix62/rs-pactum/internal/account"
 	"github.com/zsmatrix62/rs-pactum/internal/api"
+	"github.com/zsmatrix62/rs-pactum/internal/broker"
 	"github.com/zsmatrix62/rs-pactum/internal/broker/emtl/ocr"
 	"github.com/zsmatrix62/rs-pactum/internal/clock"
 	"github.com/zsmatrix62/rs-pactum/internal/config"
@@ -297,6 +298,15 @@ func runRekey(args []string) {
 	if rep.Failed > 0 {
 		os.Exit(1)
 	}
+	remaining, err := st.CountSecretsByKeyID(ctx, *from)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rekey verify failed:", err)
+		os.Exit(1)
+	}
+	if remaining > 0 {
+		fmt.Fprintf(os.Stderr, "rekey incomplete: %d secrets still encrypted with key_id %s\n", remaining, *from)
+		os.Exit(1)
+	}
 }
 
 func runServe(args []string) {
@@ -327,8 +337,9 @@ func runServe(args []string) {
 	}
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	ctx := context.Background()
-	st, err := store.OpenWithOptions(ctx, cfg.DB.DSN, store.Options{
+	startupCtx, cancelStartup := context.WithTimeout(sigCtx, 20*time.Second)
+	defer cancelStartup()
+	st, err := store.OpenWithOptions(startupCtx, cfg.DB.DSN, store.Options{
 		MaxOpen: cfg.DB.Pool.MaxOpen, MaxIdle: cfg.DB.Pool.MaxIdle,
 		ConnMaxLifetime: cfg.DB.Pool.ConnMaxLifetime.D(), ConnMaxIdleTime: cfg.DB.Pool.ConnMaxIdleTime.D(),
 		MaxAuditBytes: cfg.Audit.MaxBytes,
@@ -338,7 +349,7 @@ func runServe(args []string) {
 		logger.Error("open database failed", "error", err)
 		os.Exit(1)
 	}
-	serverUUID, err := st.AssertSession(ctx)
+	serverUUID, err := st.AssertSession(startupCtx)
 	if err != nil {
 		logger.Error("database session check failed", "error", err)
 		os.Exit(1)
@@ -353,19 +364,19 @@ func runServe(args []string) {
 	}
 	defer fileLock.Release()
 	// Acquire single-instance locks: flock + MySQL GET_LOCK.
-	lockConn, err := st.DB().Conn(ctx)
+	lockConn, err := st.DB().Conn(startupCtx)
 	if err != nil {
 		logger.Error("acquire lock connection failed", "error", err)
 		os.Exit(1)
 	}
 	var lockDBName string
-	if err := lockConn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&lockDBName); err != nil {
+	if err := lockConn.QueryRowContext(startupCtx, "SELECT DATABASE()").Scan(&lockDBName); err != nil {
 		logger.Error("lock database check failed", "error", err)
 		os.Exit(1)
 	}
 	lockName := instanceLockName("pactum_serve:", serverUUID, lockDBName)
 	var got string
-	if err := lockConn.QueryRowContext(ctx, "SELECT CAST(GET_LOCK(?, 0) AS CHAR)", lockName).Scan(&got); err != nil || got != "1" {
+	if err := lockConn.QueryRowContext(startupCtx, "SELECT CAST(GET_LOCK(?, 0) AS CHAR)", lockName).Scan(&got); err != nil || got != "1" {
 		logger.Error("serve lock held by another instance", "error", err)
 		os.Exit(75)
 	}
@@ -373,7 +384,7 @@ func runServe(args []string) {
 	// Check migration lock absent after acquiring the serve lock.
 	migLockName := instanceLockName("pactum_migrate:", serverUUID, lockDBName)
 	var used string
-	if err := lockConn.QueryRowContext(ctx, "SELECT IFNULL(CAST(IS_USED_LOCK(?) AS CHAR), '')", migLockName).Scan(&used); err != nil {
+	if err := lockConn.QueryRowContext(startupCtx, "SELECT IFNULL(CAST(IS_USED_LOCK(?) AS CHAR), '')", migLockName).Scan(&used); err != nil {
 		logger.Error("check migration lock failed", "error", err)
 		os.Exit(1)
 	}
@@ -381,7 +392,7 @@ func runServe(args []string) {
 		logger.Error("migration is running; refusing to start")
 		os.Exit(75)
 	}
-	if err := st.ValidateSchema(ctx); err != nil {
+	if err := st.ValidateSchema(startupCtx); err != nil {
 		logger.Error("schema validation failed", "error", err)
 		os.Exit(78)
 	}
@@ -399,11 +410,12 @@ func runServe(args []string) {
 		tdxCfg.Seeds = tdx.DefaultServerSeeds()
 	}
 	tdxClient := tdx.New(tdxCfg)
-	initCtx, cancelInit := context.WithTimeout(ctx, 5*time.Second)
+	initCtx, cancelInit := context.WithTimeout(startupCtx, 5*time.Second)
 	if err := tdxClient.Init(initCtx); err != nil {
 		logger.Warn("tdx endpoint init failed", "error", err)
 	}
 	cancelInit()
+	cancelStartup()
 	fuyaoClient := market.NewFuyao(market.FuyaoConfig{BaseURL: cfg.DataSources.Fuyao.BaseURL, APIKey: fuyaoKey, Timeout: cfg.DataSources.Fuyao.Timeout.D()})
 	factory, err := buildBrokerFactory(cfg, clk)
 	if err != nil {
@@ -419,6 +431,7 @@ func runServe(args []string) {
 		logger.Error("engine start failed", "error", err)
 		os.Exit(78)
 	}
+	renewDone := startRenewLoop(rootCtx, acctSvc, st, logger, cfg.Engine.RenewInterval.D())
 	apiSrv := api.NewServer(*cfg, eng, acctSvc, st, clk, logger)
 	apiSrv.StartHealth(rootCtx)
 	httpSrv := &http.Server{
@@ -515,14 +528,65 @@ func runServe(args []string) {
 	if err := httpSrv.Shutdown(shutCtx); err != nil {
 		logger.Warn("http shutdown incomplete; closing connections", "error", err)
 		_ = httpSrv.Close()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if werr := apiSrv.Wait(waitCtx); werr != nil {
+			logger.Warn("http handlers did not finish before shutdown deadline", "error", werr)
+		}
+		waitCancel()
 	}
 	rootCancel()
 	eng.Stop()
+	renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	select {
+	case <-renewDone:
+	case <-renewCtx.Done():
+		logger.Warn("renew loop did not stop before shutdown deadline")
+	}
+	renewCancel()
 	_ = st.Close()
 	logger.Info("pactum stopped", "exit_code", exitCode)
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
+}
+
+func startRenewLoop(ctx context.Context, acct *account.Service, st *store.Store, logger *slog.Logger, interval time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	if interval <= 0 {
+		close(done)
+		return done
+	}
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				rows, err := st.ListStartupAccounts(ctx)
+				if err != nil {
+					if ctx.Err() == nil {
+						logger.Warn("renew account list failed", "error", err)
+					}
+					continue
+				}
+				for _, row := range rows {
+					if ctx.Err() != nil {
+						return
+					}
+					if acct.State(row.AccountKey).Status != broker.SessionOnline {
+						continue
+					}
+					if err := acct.RenewAccount(ctx, row.AccountKey); err != nil && ctx.Err() == nil {
+						logger.Warn("account renewal failed", "account_key", row.AccountKey, "error", err)
+					}
+				}
+			}
+		}
+	}()
+	return done
 }
 
 func buildTLSConfig(c config.TLSConfig) (*tls.Config, error) {

@@ -132,17 +132,15 @@ func TestRepeatQueueAndPollFills(t *testing.T) {
 	e.bf.EnqueueTrades(brokerfake.TradesResp{List: broker.TradeList{Complete: true, Items: []broker.RemoteFill{{
 		Ref: broker.OrderRef{ID: "20261231_1", ShortID: "1", Date: "20261231", Symbol: "600519.SH"}, TradeID: "T1", Qty: 100, PriceCents: 165000, TradedAt: now,
 	}}}})
-	e.eng.PollOrdersOnce(ctx)
-	orders, err := e.st.ListOrders(ctx, e.caller, contractRow.ContractID)
-	if err != nil || len(orders) != 1 || orders[0].Status != contract.OrderFilled {
-		t.Fatalf("order1 after poll: %+v %v", orders, err)
-	}
-	// Queue head should execute now: snapshot + open orders + submit ref 2.
+	// Queue head should execute after the terminal fill: snapshot + open orders + submit ref 2.
 	e.bf.EnqueueSnapshot(brokerfake.SnapshotResp{Snap: broker.AccountSnapshot{CashCents: 100_000_000}})
 	e.bf.EnqueueOrders(brokerfake.OrdersResp{List: broker.OrderList{Complete: true}})
 	e.bf.EnqueueSubmit(brokerfake.SubmitResp{Result: broker.SubmitResult{Outcome: broker.SubmitAccepted, Ref: broker.OrderRef{ID: "20261231_2", ShortID: "2", Date: "20261231"}}})
-	e.eng.DequeueOnce(ctx, e.caller, contractRow.ContractID)
-	orders, _ = e.st.ListOrders(ctx, e.caller, contractRow.ContractID)
+	e.eng.PollOrdersOnce(ctx)
+	orders, err := e.st.ListOrders(ctx, e.caller, contractRow.ContractID)
+	if err != nil || len(orders) != 2 || orders[0].Status != contract.OrderFilled {
+		t.Fatalf("orders after poll/dequeue: %+v %v", orders, err)
+	}
 	if len(orders) != 2 {
 		t.Fatalf("expected 2 orders, got %d", len(orders))
 	}

@@ -2,18 +2,15 @@ package store_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/zsmatrix62/rs-pactum/internal/store"
+	"github.com/zsmatrix62/rs-pactum/internal/testkit"
 )
 
 func TestMigrateAndValidateSchema(t *testing.T) {
-	dsn := os.Getenv("PACTUM_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("PACTUM_TEST_MYSQL_DSN not set")
-	}
+	dsn := testkit.TestDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	plans, err := store.Migrate(ctx, dsn, false)

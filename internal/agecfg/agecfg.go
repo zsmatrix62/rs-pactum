@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 
 	"filippo.io/age"
 	"filippo.io/age/armor"
@@ -81,8 +82,19 @@ func Decrypt(ciphertext []byte, identity string) ([]byte, error) {
 
 // ReadIdentityFile loads a single X25519 age identity from a regular file
 // readable only by owner (0600/0400). Comment lines from age-keygen output are ignored.
+func openNoFollow(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("age: identity %s must not be a symlink: %w", path, err)
+		}
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
 func ReadIdentityFile(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := openNoFollow(path)
 	if err != nil {
 		return "", err
 	}

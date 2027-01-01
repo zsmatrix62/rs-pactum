@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 	"sync"
@@ -49,7 +50,7 @@ type solverFailState struct {
 }
 
 type lockEntry struct {
-	mu   sync.Mutex
+	ch   chan struct{}
 	refs int
 }
 
@@ -94,18 +95,17 @@ func NewService(st *store.Store, enc, fp *Keyring, clk clock.Clock, factory Fact
 		identFail: map[string]identFailState{}, solverFail: map[string]solverFailState{}}
 }
 
-func (s *Service) lockFor(key string) func() {
+func (s *Service) lockFor(ctx context.Context, key string) (func(), error) {
 	s.mu.Lock()
 	le, ok := s.locks[key]
 	if !ok {
-		le = &lockEntry{}
+		le = &lockEntry{ch: make(chan struct{}, 1)}
+		le.ch <- struct{}{}
 		s.locks[key] = le
 	}
 	le.refs++
 	s.mu.Unlock()
-	le.mu.Lock()
-	return func() {
-		le.mu.Unlock()
+	release := func() {
 		s.mu.Lock()
 		le.refs--
 		if le.refs == 0 && s.locks[key] == le {
@@ -113,6 +113,27 @@ func (s *Service) lockFor(key string) func() {
 		}
 		s.mu.Unlock()
 	}
+	select {
+	case <-ctx.Done():
+		release()
+		return nil, ctx.Err()
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		release()
+		return nil, ctx.Err()
+	case <-le.ch:
+		if err := ctx.Err(); err != nil {
+			le.ch <- struct{}{}
+			release()
+			return nil, err
+		}
+	}
+	return func() {
+		le.ch <- struct{}{}
+		release()
+	}, nil
 }
 
 func (s *Service) entryFor(key contract.AccountKey) *entry {
@@ -223,8 +244,15 @@ func (s *Service) CreateOrReopen(ctx context.Context, callerID contract.CallerID
 	if found {
 		lockKey = "acct:" + string(existing.AccountKey)
 	}
-	unlock := s.lockFor(lockKey)
-	defer func() { unlock() }()
+	unlock, err := s.lockFor(ctx, lockKey)
+	if err != nil {
+		return store.AccountRow{}, false, err
+	}
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	// Re-check after acquiring identity/account lock; switch to the account lock if
 	// another request created the row while we waited on the identity lock.
 	existing2, found2, err := s.lookupByIdentity(ctx, brokerType, identity)
@@ -237,8 +265,12 @@ func (s *Service) CreateOrReopen(ctx context.Context, callerID contract.CallerID
 		}
 		if lockKey != "acct:"+string(existing2.AccountKey) {
 			unlock()
+			unlock = nil
 			lockKey = "acct:" + string(existing2.AccountKey)
-			unlock = s.lockFor(lockKey)
+			unlock, err = s.lockFor(ctx, lockKey)
+			if err != nil {
+				return store.AccountRow{}, false, err
+			}
 			existing2, found2, err = s.lookupByIdentity(ctx, brokerType, identity)
 			if err != nil {
 				return store.AccountRow{}, false, err
@@ -484,6 +516,22 @@ func (s *Service) clearSolverFailure(key string) {
 	s.mu.Unlock()
 }
 
+func (s *Service) networkBackoffUntil(e *entry, now time.Time) (time.Time, bool) {
+	if e.state.Status == broker.SessionOffline && e.state.OfflineReason == broker.OfflineNetwork &&
+		e.state.NextRetryAt != nil && now.Before(*e.state.NextRetryAt) {
+		return *e.state.NextRetryAt, true
+	}
+	return time.Time{}, false
+}
+
+func (s *Service) resetLoginFailure(ctx context.Context, key contract.AccountKey, now time.Time) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := s.st.ResetLoginFailure(rctx, key, now); err != nil {
+		slog.Warn("reset login failure failed", "account_key", key, "error", err)
+	}
+}
+
 func brokerErrKind(err error) (broker.ErrorKind, int, time.Duration) {
 	var be *broker.BrokerError
 	if errors.As(err, &be) {
@@ -595,14 +643,16 @@ func (s *Service) handleLoginError(ctx context.Context, budgetKey string, existi
 		}
 		return &RateLimitError{RetryAfter: retryAfter}
 	default:
+		t := now.Add(s.limits.CooldownBase)
+		s.setCooling(budgetKey, t)
 		if e != nil {
-			t := now.Add(s.limits.CooldownBase)
 			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineNetwork, NextRetryAt: &t}
 		}
-		if kind == broker.ErrSessionExpired {
-			// fall through as unavailable
+		reason := "network"
+		if kind != broker.ErrTransport && kind != broker.ErrOther {
+			reason = "broker_unavailable"
 		}
-		return &BrokerUnavailableError{Reason: "broker_unavailable", Err: loginErr}
+		return &BrokerUnavailableError{Reason: reason, Err: loginErr}
 	}
 }
 
@@ -630,7 +680,10 @@ func maxAttemptsAuto(failed uint64, threshold, hardLimit int) int {
 
 // AutoLogin tries to log in an existing account. It is used by startup/recovery and lazy offline recovery.
 func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broker.SessionState, error) {
-	unlock := s.lockFor("acct:" + string(key))
+	unlock, err := s.lockFor(ctx, "acct:"+string(key))
+	if err != nil {
+		return broker.SessionState{Status: broker.SessionOffline}, err
+	}
 	defer unlock()
 	e := s.entryFor(key)
 	if e == nil {
@@ -657,6 +710,10 @@ func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broke
 		return e.state, &AccountOfflineError{Reason: broker.OfflineAuthFailed}
 	}
 	budgetKey := "acct:" + string(key)
+	if until, ok := s.networkBackoffUntil(e, now); ok {
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineNetwork, NextRetryAt: &until}
+		return e.state, &AccountOfflineError{Reason: broker.OfflineNetwork, NextRetryAt: &until}
+	}
 	if until, ok := s.coolingUntil(budgetKey, now); ok {
 		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed, NextRetryAt: &until}
 		return e.state, &AccountOfflineError{Reason: broker.OfflineAuthFailed, NextRetryAt: &until}
@@ -700,9 +757,7 @@ func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broke
 		return e.state, herr
 	}
 	if row.LoginFailedAttempts > 0 || row.LoginLockedAt != nil {
-		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		_ = s.st.ResetLoginFailure(rctx, key, now)
-		rcancel()
+		s.resetLoginFailure(ctx, key, now)
 	}
 	s.clearCooling(budgetKey)
 	s.clearSolverFailure(budgetKey)
@@ -715,7 +770,10 @@ func (s *Service) AutoLogin(ctx context.Context, key contract.AccountKey) (broke
 
 // WithBroker executes fn under the account lock, ensuring an online broker and single retry on SessionExpired.
 func (s *Service) WithBroker(ctx context.Context, key contract.AccountKey, fn func(broker.Broker) error) error {
-	unlock := s.lockFor("acct:" + string(key))
+	unlock, err := s.lockFor(ctx, "acct:"+string(key))
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	e := s.entryFor(key)
 	if e == nil {
@@ -727,16 +785,17 @@ func (s *Service) WithBroker(ctx context.Context, key contract.AccountKey, fn fu
 		s.putEntry(e)
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	now := s.clk.Now().UTC()
 	if e.state.Status != broker.SessionOnline || e.broker == nil {
 		// release entry lock while AutoLogin takes it? AutoLogin locks entry; avoid recursive deadlock:
 		// perform login inline using a helper that assumes e.mu is held.
-		if err := s.loginEntryLocked(ctx, e, now); err != nil {
+		if err := s.loginEntryLocked(ctx, e, s.clk.Now().UTC()); err != nil {
+			e.mu.Unlock()
 			return err
 		}
 	}
-	err := fn(e.broker)
+	b := e.broker
+	e.mu.Unlock()
+	err = fn(b)
 	if err == nil {
 		return nil
 	}
@@ -744,24 +803,33 @@ func (s *Service) WithBroker(ctx context.Context, key contract.AccountKey, fn fu
 	if errors.As(err, &be) {
 		switch be.Kind {
 		case broker.ErrSessionExpired:
+			e.mu.Lock()
 			e.broker = nil
 			e.state = broker.SessionState{Status: broker.SessionOffline}
-			if lerr := s.loginEntryLocked(ctx, e, now); lerr != nil {
+			lerr := s.loginEntryLocked(ctx, e, s.clk.Now().UTC())
+			b = e.broker
+			e.mu.Unlock()
+			if lerr != nil {
 				return lerr
 			}
-			if err2 := fn(e.broker); err2 != nil {
+			if err2 := fn(b); err2 != nil {
 				// If second attempt also SessionExpired, return error; account offline.
 				var be2 *broker.BrokerError
 				if errors.As(err2, &be2) && be2.Kind == broker.ErrSessionExpired {
+					e.mu.Lock()
 					e.broker = nil
 					e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineNetwork}
+					e.mu.Unlock()
 				}
 				return err2
 			}
 			return nil
 		case broker.ErrAuthFailed:
+			now := s.clk.Now().UTC()
+			e.mu.Lock()
 			e.broker = nil
 			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed}
+			e.mu.Unlock()
 			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			_, _, rerr := s.st.RecordLoginFailure(pctx, key, s.limits.LoginHardLimit, uint64(s.limits.LoginHardLimit), now)
 			cancel()
@@ -773,11 +841,13 @@ func (s *Service) WithBroker(ctx context.Context, key contract.AccountKey, fn fu
 			if ra <= 0 {
 				ra = time.Second
 			}
-			t := now.Add(ra)
+			t := s.clk.Now().UTC().Add(ra)
 			s.setCooling("acct:"+string(key), t)
+			e.mu.Lock()
 			e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineRateLimited, NextRetryAt: &t}
 			// For read-only queries keep session? docs says account sets offline/rate_limited.
 			e.broker = nil
+			e.mu.Unlock()
 		}
 	}
 	return err
@@ -796,6 +866,10 @@ func (s *Service) loginEntryLocked(ctx context.Context, e *entry, now time.Time)
 		return &AccountOfflineError{Reason: broker.OfflineAuthFailed}
 	}
 	budgetKey := "acct:" + string(key)
+	if until, ok := s.networkBackoffUntil(e, now); ok {
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineNetwork, NextRetryAt: &until}
+		return &AccountOfflineError{Reason: broker.OfflineNetwork, NextRetryAt: &until}
+	}
 	if until, ok := s.coolingUntil(budgetKey, now); ok {
 		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed, NextRetryAt: &until}
 		return &AccountOfflineError{Reason: broker.OfflineAuthFailed, NextRetryAt: &until}
@@ -838,9 +912,7 @@ func (s *Service) loginEntryLocked(ctx context.Context, e *entry, now time.Time)
 		return herr
 	}
 	if row.LoginFailedAttempts > 0 || row.LoginLockedAt != nil {
-		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		_ = s.st.ResetLoginFailure(rctx, key, now)
-		rcancel()
+		s.resetLoginFailure(ctx, key, now)
 	}
 	s.clearCooling(budgetKey)
 	s.clearSolverFailure(budgetKey)
@@ -851,8 +923,8 @@ func (s *Service) loginEntryLocked(ctx context.Context, e *entry, now time.Time)
 	return nil
 }
 
-// ReauthenticateInCallback re-logs in while the caller already holds the account entry lock
-// (used by engine inside account.WithBroker on SessionExpired during submit/cancel).
+// ReauthenticateInCallback re-logs in while invoked from an account.WithBroker callback
+// (used by engine on SessionExpired during submit/cancel); It locks the entry itself.
 func (s *Service) ReauthenticateInCallback(ctx context.Context, key contract.AccountKey) (broker.Broker, error) {
 	e := s.entryFor(key)
 	if e == nil {
@@ -863,11 +935,100 @@ func (s *Service) ReauthenticateInCallback(ctx context.Context, key contract.Acc
 		e = &entry{row: row, state: broker.SessionState{Status: broker.SessionOffline}}
 		s.putEntry(e)
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.state = broker.SessionState{Status: broker.SessionOffline}
 	if err := s.loginEntryLocked(ctx, e, s.clk.Now().UTC()); err != nil {
 		return nil, err
 	}
 	return e.broker, nil
+}
+
+// RenewAccount proactively renews an online account session. Offline or unloaded accounts are skipped.
+func (s *Service) RenewAccount(ctx context.Context, key contract.AccountKey) error {
+	unlock, err := s.lockFor(ctx, "acct:"+string(key))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	e := s.entryFor(key)
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	if e.state.Status != broker.SessionOnline || e.broker == nil {
+		e.mu.Unlock()
+		return nil
+	}
+	b := e.broker
+	if !b.Capabilities().HasSession {
+		e.mu.Unlock()
+		return nil
+	}
+	now := s.clk.Now().UTC()
+	row, err := s.st.GetAccountByKey(ctx, key)
+	if err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	e.row = row
+	budgetKey := "acct:" + string(key)
+	if row.LoginLockedAt != nil {
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed}
+		e.mu.Unlock()
+		return &AccountOfflineError{Reason: broker.OfflineAuthFailed}
+	}
+	if until, ok := s.networkBackoffUntil(e, now); ok {
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineNetwork, NextRetryAt: &until}
+		e.mu.Unlock()
+		return &AccountOfflineError{Reason: broker.OfflineNetwork, NextRetryAt: &until}
+	}
+	if until, ok := s.coolingUntil(budgetKey, now); ok {
+		reason := e.state.OfflineReason
+		if reason == "" {
+			reason = broker.OfflineAuthFailed
+		}
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: reason, NextRetryAt: &until}
+		e.mu.Unlock()
+		return &AccountOfflineError{Reason: reason, NextRetryAt: &until}
+	}
+	if until, ok := s.solverBackoffUntil(budgetKey, now); ok {
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineSolverUnavailable, NextRetryAt: &until}
+		e.mu.Unlock()
+		return &AccountOfflineError{Reason: broker.OfflineSolverUnavailable, NextRetryAt: &until}
+	}
+	maxAttempts := maxAttemptsAuto(row.LoginFailedAttempts, s.limits.LoginFailThreshold, s.limits.LoginHardLimit)
+	if maxAttempts <= 0 {
+		e.state = broker.SessionState{Status: broker.SessionOffline, OfflineReason: broker.OfflineAuthFailed}
+		e.mu.Unlock()
+		return &AccountOfflineError{Reason: broker.OfflineAuthFailed}
+	}
+	e.mu.Unlock()
+
+	state, renewErr := b.Renew(ctx, broker.RenewRequest{MaxAttempts: maxAttempts})
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if renewErr != nil {
+		errNow := s.clk.Now().UTC()
+		herr := s.handleLoginError(ctx, budgetKey, row, true, renewErr, errNow, false, e)
+		if until, ok := s.coolingUntil(budgetKey, errNow); ok {
+			e.state.NextRetryAt = &until
+		}
+		return herr
+	}
+	if row.LoginFailedAttempts > 0 || row.LoginLockedAt != nil {
+		s.resetLoginFailure(ctx, key, s.clk.Now().UTC())
+	}
+	s.clearCooling(budgetKey)
+	s.clearSolverFailure(budgetKey)
+	if state.Status == "" {
+		state = broker.SessionState{Status: broker.SessionOnline}
+	}
+	e.state = state
+	e.row.LoginFailedAttempts = 0
+	e.row.LoginLockedAt = nil
+	return nil
 }
 
 // ReencryptAll performs CAS re-encryption from one key_id to another (used by pactum rekey).

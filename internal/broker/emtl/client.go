@@ -132,6 +132,9 @@ type Client struct {
 	captchaTimeout time.Duration
 	maxAttempts    int
 	reloginMu      sync.Mutex
+	// disableAutoRelogin makes query retries surface session expiry to the
+	// adapter so account login budgets stay in charge of re-auth.
+	disableAutoRelogin bool
 
 	mu          sync.Mutex
 	validateKey string
@@ -242,6 +245,13 @@ func (c *Client) setValidateKey(key string) {
 
 func (c *Client) clearValidateKey() {
 	c.setValidateKey("")
+}
+
+func (c *Client) clearCredentials() {
+	c.mu.Lock()
+	c.validateKey = ""
+	c.creds = nil
+	c.mu.Unlock()
 }
 
 func (c *Client) setUsername(username string) {
@@ -454,6 +464,9 @@ func (c *Client) querySomethingWithRetry(ctx context.Context, tag Tag, form Form
 	}
 	if c.sessionEpoch() != epoch {
 		return c.querySomething(ctx, tag, form)
+	}
+	if c.disableAutoRelogin {
+		return nil, err
 	}
 	if _, lerr := c.reLogin(ctx, epoch); lerr != nil {
 		return nil, lerr

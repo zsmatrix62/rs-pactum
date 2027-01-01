@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -198,7 +200,7 @@ func Default() *Config {
 		},
 		DataSources: DataSourcesConfig{
 			TDX:   TDXConfig{Timeout: Duration(5 * time.Second)},
-			Fuyao: FuyaoConfig{BaseURL: "https://fuyao.example", Timeout: Duration(10 * time.Second)},
+			Fuyao: FuyaoConfig{BaseURL: "", Timeout: Duration(10 * time.Second)},
 		},
 		OCR:   OCRConfig{Mode: "off", Timeout: Duration(3 * time.Second)},
 		Audit: AuditConfig{MaxBytes: 16 * 1024},
@@ -278,8 +280,19 @@ func resolveAgeIdentity(identityPath string) (string, error) {
 	return "", fmt.Errorf("age identity not found (checked %s)", strings.Join(candidates, ", "))
 }
 
+func openNoFollow(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("config file %s must not be a symlink: %w", path, err)
+		}
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
 func readConfigFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
@@ -372,14 +385,26 @@ func (c *Config) Validate() error {
 	if c.HTTP.Limits.BodyBytes <= 0 || c.HTTP.Limits.BodyBytes > 64<<20 {
 		return errors.New("http.limits.body_bytes out of range")
 	}
-	if c.HTTP.RateLimit.CallerPerMinute <= 0 || c.HTTP.RateLimit.CallerBurst <= 0 || c.HTTP.RateLimit.TableCapacity <= 0 {
-		return errors.New("invalid rate limit settings")
+	if err := validateRouteTimeouts(c.HTTP.RouteTimeouts); err != nil {
+		return err
+	}
+	if err := validateRateLimit(c.HTTP.RateLimit); err != nil {
+		return err
+	}
+	if err := validateFuyaoBaseURL(c.DataSources.Fuyao.BaseURL); err != nil {
+		return err
 	}
 	if c.Engine.SubmitTimeout.D() <= 0 || c.Engine.OrderPollInterval.D() <= 0 || c.Engine.ScanInterval.D() <= 0 {
 		return errors.New("invalid engine intervals")
 	}
 	if c.Engine.LoginFailThreshold <= 0 || c.Engine.LoginHardLimit < c.Engine.LoginFailThreshold {
 		return errors.New("invalid login budget thresholds")
+	}
+	if c.Engine.RenewInterval.D() <= 0 {
+		return errors.New("engine.renew_interval must be positive")
+	}
+	if c.Engine.WorkerCount <= 0 {
+		return errors.New("engine.worker_count must be positive")
 	}
 	if c.Engine.ShutdownTimeout.D() <= 0 || c.Engine.ShutdownTimeout.D() > 140*time.Second {
 		return errors.New("engine.shutdown_timeout must be in (0, 140s]")
@@ -395,6 +420,65 @@ func (c *Config) Validate() error {
 	}
 	if c.Audit.MaxBytes <= 0 || c.Audit.MaxBytes > 1<<20 {
 		return errors.New("audit.max_bytes out of range")
+	}
+	return nil
+}
+
+func validateRouteTimeouts(rt RouteTimeouts) error {
+	fields := []struct {
+		name string
+		d    Duration
+	}{
+		{"default", rt.Default},
+		{"login", rt.Login},
+		{"signal", rt.Signal},
+	}
+	for _, f := range fields {
+		if f.d.D() <= 0 || f.d.D() > 300*time.Second {
+			return fmt.Errorf("http.route_timeouts.%s must be in (0, 300s]", f.name)
+		}
+	}
+	return nil
+}
+
+func validateRateLimit(r RateLimitConfig) error {
+	fields := []struct {
+		name  string
+		value int
+	}{
+		{"caller_per_minute", r.CallerPerMinute},
+		{"caller_burst", r.CallerBurst},
+		{"events_per_minute", r.EventsPerMinute},
+		{"events_burst", r.EventsBurst},
+		{"login_per_minute", r.LoginPerMinute},
+		{"login_burst", r.LoginBurst},
+		{"ip_per_minute", r.IPPerMinute},
+		{"ip_burst", r.IPBurst},
+		{"table_capacity", r.TableCapacity},
+	}
+	for _, f := range fields {
+		if f.value <= 0 || f.value > 1_000_000 {
+			return fmt.Errorf("http.rate_limit.%s must be in (0, 1000000]", f.name)
+		}
+	}
+	if r.TableIdleTTL.D() <= 0 || r.TableIdleTTL.D() > 24*time.Hour {
+		return errors.New("http.rate_limit.table_idle_ttl must be in (0, 24h]")
+	}
+	return nil
+}
+
+func validateFuyaoBaseURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return errors.New("data_sources.fuyao.base_url is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("data_sources.fuyao.base_url must be an http(s) URL")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "fuyao.example" {
+		return errors.New("data_sources.fuyao.base_url must not use placeholder host fuyao.example")
 	}
 	return nil
 }

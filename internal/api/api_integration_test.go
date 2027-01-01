@@ -77,7 +77,7 @@ func TestAPIEndToEnd(t *testing.T) {
 	mf.SetQuote(market.Quote{Symbol: "600519.SH", TradeDate: "2026-12-31", Last: 165000, Ask1: 165100, Bid1: 164900, Suspended: &off, ObservedAt: now})
 	cfg := config.Default()
 	cfg.Mode = "dev"
-	cfg.DB.DSN = os.Getenv("PACTUM_TEST_MYSQL_DSN")
+	cfg.DB.DSN = testkit.TestDSN(t)
 	eng := engine.New(st, acctSvc, mf, mf, clk, cfg.Engine, nil)
 	if err := eng.RefreshCalendar(ctx); err != nil {
 		t.Fatal(err)

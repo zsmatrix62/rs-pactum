@@ -262,6 +262,22 @@ func (s *Store) getContractByClientID(ctx context.Context, callerID contract.Cal
 	return scanContract(row)
 }
 
+// LookupContractReplay checks whether (caller_id, client_contract_id) already exists
+// before create-time/calendar checks. found=false means no existing row.
+func (s *Store) LookupContractReplay(ctx context.Context, callerID contract.CallerID, spec contract.Spec, fingerprint [32]byte) (CreateResult, bool, error) {
+	existing, err := s.getContractByClientID(ctx, callerID, spec.ClientContractID)
+	if errors.Is(err, ErrNotFound) {
+		return CreateResult{}, false, nil
+	}
+	if err != nil {
+		return CreateResult{}, false, err
+	}
+	if equalFingerprint(existing, spec, fingerprint) {
+		return CreateResult{Created: false, Contract: existing}, true, nil
+	}
+	return CreateResult{}, true, ErrContractIDConflict
+}
+
 func (s *Store) GetContract(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID) (contract.Contract, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+contractSelectColumns+` FROM pctm_contracts WHERE contract_id=? AND caller_id=?`, contractID, callerID)
 	c, err := scanContract(row)
@@ -298,6 +314,49 @@ func (s *Store) fillContractDerived(ctx context.Context, c *contract.Contract) e
 	c.HasUnknownOrder = unknown > 0
 	c.AcceptedCount = accepted
 	c.InflightCount = inflight
+	return nil
+}
+
+// fillContractDerivedBatch loads derived order counts for all contracts in one query.
+func (s *Store) fillContractDerivedBatch(ctx context.Context, items []contract.Contract) error {
+	if len(items) == 0 {
+		return nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(items)), ",")
+	args := make([]any, len(items))
+	for i := range items {
+		args[i] = items[i].ContractID
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT contract_id,
+		COUNT(CASE WHEN status='unknown' THEN 1 END),
+		COUNT(*),
+		COUNT(CASE WHEN status IN ('pending_submit','submitted','partially_filled') THEN 1 END)
+		FROM pctm_orders WHERE contract_id IN (`+placeholders+`) GROUP BY contract_id`, args...)
+	if err != nil {
+		return err
+	}
+	type counts struct{ unknown, accepted, inflight int64 }
+	found := make(map[contract.ContractID]counts, len(items))
+	for rows.Next() {
+		var id string
+		var c counts
+		if err := rows.Scan(&id, &c.unknown, &c.accepted, &c.inflight); err != nil {
+			rows.Close()
+			return err
+		}
+		found[contract.ContractID(id)] = c
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for i := range items {
+		c := found[items[i].ContractID]
+		items[i].HasUnknownOrder = c.unknown > 0
+		items[i].AcceptedCount = c.accepted
+		items[i].InflightCount = c.inflight
+	}
 	return nil
 }
 
@@ -360,26 +419,28 @@ func (s *Store) ListContracts(ctx context.Context, callerID contract.CallerID, f
 	if err != nil {
 		return nil, "", err
 	}
-	defer rows.Close()
 	var items []contract.Contract
 	for rows.Next() {
 		c, err := scanContract(rows)
 		if err != nil {
-			return nil, "", err
-		}
-		if err := s.fillContractDerived(ctx, &c); err != nil {
+			rows.Close()
 			return nil, "", err
 		}
 		items = append(items, c)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, "", err
 	}
+	rows.Close()
 	var next string
 	if len(items) > limit {
 		items = items[:limit]
 		last := items[len(items)-1]
 		next = encodeContractCursor(last.CreatedAt, last.ContractID)
+	}
+	if err := s.fillContractDerivedBatch(ctx, items); err != nil {
+		return nil, "", err
 	}
 	return items, next, nil
 }
@@ -427,6 +488,10 @@ func (s *Store) ControlContract(ctx context.Context, callerID contract.CallerID,
 		dec, err := decide(c, unknown)
 		if err != nil {
 			return err
+		}
+		if dec.Event == "" && dec.Status == c.Status && dec.PausedByUser == c.PausedByUser {
+			out = c
+			return nil
 		}
 		c.Status = dec.Status
 		c.PausedByUser = dec.PausedByUser

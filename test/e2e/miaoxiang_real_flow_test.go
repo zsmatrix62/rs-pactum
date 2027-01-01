@@ -55,13 +55,7 @@ func TestMiaoxiangRealSimulatedFlow(t *testing.T) {
 	if err != nil || qty <= 0 {
 		t.Fatalf("invalid PACTUM_MIAOXIANG_E2E_QUANTITY %q", qtyRaw)
 	}
-	dsn := os.Getenv("PACTUM_TEST_MYSQL_DSN")
-	if dsn == "" {
-		if os.Getenv("PACTUM_TEST_REQUIRE_DB") == "1" {
-			t.Fatal("PACTUM_TEST_MYSQL_DSN is required")
-		}
-		t.Skip("integration: PACTUM_TEST_MYSQL_DSN not set")
-	}
+	dsn := testkit.TestDSN(t)
 
 	st := testkit.OpenTestStore(t)
 	testkit.TruncateAll(t, st)

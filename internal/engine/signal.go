@@ -28,6 +28,26 @@ func (e *Engine) rejectSignal(ctx context.Context, callerID contract.CallerID, c
 	return receipt, err
 }
 
+// signalOperationalReason classifies broker/account failures that must still
+// produce a HTTP 200 signal receipt (rejected) instead of an API error.
+func signalOperationalReason(err error) (contract.ReasonCode, bool) {
+	if err == nil {
+		return "", false
+	}
+	var off *account.AccountOfflineError
+	var login *account.LoginFailedError
+	if errors.As(err, &off) || errors.As(err, &login) {
+		return contract.ReasonAccountOffline, true
+	}
+	var unavail *account.BrokerUnavailableError
+	var rate *account.RateLimitError
+	var be *broker.BrokerError
+	if errors.As(err, &unavail) || errors.As(err, &rate) || errors.As(err, &be) {
+		return contract.ReasonBrokerUnavailable, true
+	}
+	return "", false
+}
+
 // SendSignal processes a signal synchronously under the account lock (validation -> accept -> submit).
 func (e *Engine) SendSignal(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID, input contract.SignalInput) (store.SignalRow, error) {
 	ctx = e.withHooks(ctx)
@@ -88,6 +108,9 @@ func (e *Engine) SendSignal(ctx context.Context, callerID contract.CallerID, con
 		}
 		if c.Spec.Type.IsRepeat() && (facts.Inflight > 0 || facts.QueueLen > 0) {
 			if c.Spec.Params.InflightPolicy == contract.InflightQueue {
+				if input.ExpiresAt != nil && !facts.Now.Before(*input.ExpiresAt) {
+					return rejectPlan(contract.ReasonContractNotActive, "signal expired"), nil
+				}
 				exp := input.ExpiresAt
 				if exp == nil {
 					v := c.Spec.ValidUntil.UTC()
@@ -119,11 +142,39 @@ func (e *Engine) SendSignal(ctx context.Context, callerID contract.CallerID, con
 		if e.rootCtx != nil && !e.isRecovered(c0.Spec.AccountKey) {
 			return &account.AccountOfflineError{Reason: broker.OfflineNetwork}
 		}
+		closureErr = nil
+		now = e.clk.Now().UTC()
+		tradeDate = market.BeijingDate(now)
+		calOK, err = e.calendarAvailable(ctx, now)
+		if err != nil {
+			closureErr = err
+			return err
+		}
+		tradingDay, err = e.st.IsTradingDay(ctx, market.DateOnly(now))
+		if err != nil {
+			closureErr = err
+			return err
+		}
+		inSession = market.IsTradingSession(now)
 		eval, err := e.evaluateSignal(ctx, b, c0.Spec, input.Kind, now, tradeDate)
 		if err != nil {
 			closureErr = err
 			return err
 		}
+		// Refresh time again right before the final acceptance transaction.
+		now = e.clk.Now().UTC()
+		tradeDate = market.BeijingDate(now)
+		calOK, err = e.calendarAvailable(ctx, now)
+		if err != nil {
+			closureErr = err
+			return err
+		}
+		tradingDay, err = e.st.IsTradingDay(ctx, market.DateOnly(now))
+		if err != nil {
+			closureErr = err
+			return err
+		}
+		inSession = market.IsTradingSession(now)
 		finalDecider := func(facts contract.SignalFacts) (contract.SignalPlan, error) {
 			c := facts.Contract
 			if c.Status != contract.ContractActive {
@@ -141,8 +192,20 @@ func (e *Engine) SendSignal(ctx context.Context, callerID contract.CallerID, con
 			if c.ReachedMaxDays(facts.ExecutedDays, facts.TradeDate, c.LastExecTradeDate) {
 				return rejectPlan(contract.ReasonContractNotActive, "contract max_days reached"), nil
 			}
+			if !e.isSupportedSymbol(c.Spec.Symbol) {
+				return rejectPlan(contract.ReasonUnsupportedSymbol, ""), nil
+			}
+			if !calOK {
+				return rejectPlan(contract.ReasonCalendarUnavailable, ""), nil
+			}
+			if !tradingDay || !inSession || !market.IsTradingSession(facts.Now) {
+				return rejectPlan(contract.ReasonNonTradingTime, ""), nil
+			}
 			if c.Spec.Type.IsRepeat() && (facts.Inflight > 0 || facts.QueueLen > 0) {
 				if c.Spec.Params.InflightPolicy == contract.InflightQueue {
+					if input.ExpiresAt != nil && !facts.Now.Before(*input.ExpiresAt) {
+						return rejectPlan(contract.ReasonContractNotActive, "signal expired"), nil
+					}
 					exp := input.ExpiresAt
 					if exp == nil {
 						v := c.Spec.ValidUntil.UTC()
@@ -160,6 +223,9 @@ func (e *Engine) SendSignal(ctx context.Context, callerID contract.CallerID, con
 			if eval.Order == nil {
 				return rejectPlan(contract.ReasonBrokerUnavailable, "validation result missing"), nil
 			}
+			if eval.Order.TradeDate != facts.TradeDate {
+				return rejectPlan(contract.ReasonQuoteUnavailable, "quote is not for current trade date"), nil
+			}
 			return contract.SignalPlan{Action: contract.SignalActionAccept, Order: eval.Order, AuditPayload: eval.AuditPayload}, nil
 		}
 		r, p, err := e.st.AcceptSignal(ctx, callerID, contractID, input, now, tradeDate, finalDecider)
@@ -175,14 +241,15 @@ func (e *Engine) SendSignal(ctx context.Context, callerID contract.CallerID, con
 		return nil
 	})
 	if withErr != nil {
-		if closureErr != nil {
-			return store.SignalRow{}, closureErr
+		reason, operational := signalOperationalReason(withErr)
+		if !operational {
+			reason, operational = signalOperationalReason(closureErr)
 		}
-		reason := contract.ReasonBrokerUnavailable
-		var off *account.AccountOfflineError
-		var login *account.LoginFailedError
-		if errors.As(withErr, &off) || errors.As(withErr, &login) {
-			reason = contract.ReasonAccountOffline
+		if !operational {
+			if closureErr != nil {
+				return store.SignalRow{}, closureErr
+			}
+			return store.SignalRow{}, withErr
 		}
 		receipt, err := e.rejectSignal(ctx, callerID, contractID, input, reason, "", now, tradeDate)
 		if err != nil {
@@ -256,7 +323,10 @@ func (e *Engine) evaluateSignal(ctx context.Context, b broker.Broker, spec contr
 		return reject(contract.ReasonQuoteUnavailable, "quote is not for current trade date"), nil
 	}
 	orders, oerr := b.Orders(ctx, broker.OrderQuery{Symbol: broker.Symbol(spec.Symbol), OpenOnly: true})
-	if oerr != nil || !orders.Complete {
+	if oerr != nil {
+		return signalEvalResult{}, oerr
+	}
+	if !orders.Complete {
 		return reject(contract.ReasonBrokerUnavailable, "broker orders query failed or incomplete"), nil
 	}
 	for _, ro := range orders.Items {
@@ -266,7 +336,7 @@ func (e *Engine) evaluateSignal(ctx context.Context, b broker.Broker, spec contr
 	}
 	snap, serr := b.Snapshot(ctx)
 	if serr != nil {
-		return reject(contract.ReasonBrokerUnavailable, "broker snapshot failed"), nil
+		return signalEvalResult{}, serr
 	}
 	audit.CashCents = snap.CashCents
 	var sellable int64
@@ -484,6 +554,10 @@ func normalizeDate(s string) string {
 
 // DequeueOnce attempts to process the queue head for a contract (called on triggers/scan).
 func (e *Engine) DequeueOnce(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID) {
+	e.dequeueOnce(ctx, callerID, contractID, false)
+}
+
+func (e *Engine) dequeueOnce(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID, allowUnrecovered bool) {
 	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
 	tradeDate := market.BeijingDate(now)
@@ -494,13 +568,14 @@ func (e *Engine) DequeueOnce(ctx context.Context, callerID contract.CallerID, co
 	if c0.Status != contract.ContractActive {
 		return
 	}
-	if e.rootCtx != nil && !e.isRecovered(c0.Spec.AccountKey) {
+	if !allowUnrecovered && e.rootCtx != nil && !e.isRecovered(c0.Spec.AccountKey) {
 		return
 	}
 	tradingDay, tdErr := e.st.IsTradingDay(ctx, market.DateOnly(now))
 	if tdErr != nil || !tradingDay {
 		return
 	}
+	const maxDequeueSteps = 100
 	head, err := e.st.PeekQueued(ctx, contractID)
 	if errors.Is(err, store.ErrNotFound) {
 		return
@@ -509,13 +584,28 @@ func (e *Engine) DequeueOnce(ctx context.Context, callerID contract.CallerID, co
 		return
 	}
 	if head.ExpiresAt != nil && !now.Before(*head.ExpiresAt) {
-		_, _ = e.st.Dequeue(ctx, callerID, contractID, now, tradeDate, func(facts contract.SignalFacts, h store.SignalRow) (contract.SignalPlan, error) {
-			if h.ExpiresAt != nil && !facts.Now.Before(*h.ExpiresAt) {
-				return contract.SignalPlan{Action: contract.SignalActionDrop, ReasonCode: contract.ReasonContractNotActive, Reason: "signal expired"}, nil
+		for i := 0; i < maxDequeueSteps; i++ {
+			res, derr := e.st.Dequeue(ctx, callerID, contractID, now, tradeDate, func(facts contract.SignalFacts, h store.SignalRow) (contract.SignalPlan, error) {
+				if h.ExpiresAt != nil && !facts.Now.Before(*h.ExpiresAt) {
+					return contract.SignalPlan{Action: contract.SignalActionDrop, ReasonCode: contract.ReasonContractNotActive, Reason: "signal expired"}, nil
+				}
+				return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+			})
+			if derr != nil {
+				return
 			}
-			return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
-		})
-		return
+			if res.Action == contract.SignalActionDrop || res.Action == contract.SignalActionReject {
+				continue
+			}
+			break
+		}
+		head, err = e.st.PeekQueued(ctx, contractID)
+		if err != nil {
+			return
+		}
+		if head.ExpiresAt != nil && !now.Before(*head.ExpiresAt) {
+			return
+		}
 	}
 	// Do not call the broker when the contract already has an inflight or unknown order.
 	if _, _, inflight, unknown, _, err := e.st.ContractCounts(ctx, contractID, tradeDate); err == nil && (inflight > 0 || unknown > 0) {
@@ -527,64 +617,145 @@ func (e *Engine) DequeueOnce(ctx context.Context, callerID contract.CallerID, co
 	if ok, err := e.calendarAvailable(ctx, now); err != nil || !ok {
 		return
 	}
-	_ = e.acct.WithBroker(ctx, c0.Spec.AccountKey, func(b broker.Broker) error {
-		eval, err := e.evaluateSignal(ctx, b, c0.Spec, head.Kind, now, tradeDate)
-		if err != nil {
-			return err
-		}
-		decider := func(facts contract.SignalFacts, h store.SignalRow) (contract.SignalPlan, error) {
-			c := facts.Contract
-			if h.ExpiresAt != nil && !facts.Now.Before(*h.ExpiresAt) {
-				return contract.SignalPlan{Action: contract.SignalActionDrop, Reason: "expired"}, nil
+	withErr := e.acct.WithBroker(ctx, c0.Spec.AccountKey, func(b broker.Broker) error {
+		for step := 0; step < maxDequeueSteps; step++ {
+			now = e.clk.Now().UTC()
+			tradeDate = market.BeijingDate(now)
+			head, err := e.st.PeekQueued(ctx, contractID)
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
 			}
-			if c.Status.Terminal() {
-				return contract.SignalPlan{Action: contract.SignalActionDrop, Reason: "contract ended"}, nil
+			if err != nil {
+				return err
 			}
-			if !facts.Now.Before(c.Spec.ValidUntil) {
-				return contract.SignalPlan{Action: contract.SignalActionDrop, Reason: "contract expired"}, nil
-			}
-			if c.ReachedMaxDays(facts.ExecutedDays, facts.TradeDate, c.LastExecTradeDate) {
-				return contract.SignalPlan{Action: contract.SignalActionDrop, Reason: "contract max_days reached"}, nil
-			}
-			if c.Status != contract.ContractActive {
-				return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
-			}
-			if !market.IsTradingSession(facts.Now) {
-				return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
-			}
-			if !directionMatches(c.Spec.Type, h.Kind) {
-				return rejectPlan(contract.ReasonDirectionMismatch, ""), nil
-			}
-			if exhausted, code := c.QuotaExhausted(facts.Accepted, facts.Daily); exhausted {
-				return rejectPlan(code, ""), nil
-			}
-			if facts.Inflight > 0 || facts.Unknown > 0 {
-				return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
-			}
-			if eval.RejectCode != "" {
-				switch eval.RejectCode {
-				case contract.ReasonAccountOffline, contract.ReasonBrokerUnavailable, contract.ReasonQuoteUnavailable, contract.ReasonCalendarUnavailable:
+			if head.ExpiresAt != nil && !now.Before(*head.ExpiresAt) {
+				res, derr := e.st.Dequeue(ctx, callerID, contractID, now, tradeDate, func(facts contract.SignalFacts, h store.SignalRow) (contract.SignalPlan, error) {
+					if h.ExpiresAt != nil && !facts.Now.Before(*h.ExpiresAt) {
+						return contract.SignalPlan{Action: contract.SignalActionDrop, ReasonCode: contract.ReasonContractNotActive, Reason: "signal expired"}, nil
+					}
 					return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
-				default:
-					plan := rejectPlan(eval.RejectCode, eval.RejectReason)
-					plan.AuditPayload = eval.AuditPayload
-					return plan, nil
+				})
+				if derr != nil {
+					return derr
 				}
+				if res.Action == contract.SignalActionDrop || res.Action == contract.SignalActionReject {
+					continue
+				}
+				return nil
 			}
-			if eval.Order == nil {
-				return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+			tradingDay, tdErr = e.st.IsTradingDay(ctx, market.DateOnly(now))
+			if tdErr != nil {
+				return tdErr
 			}
-			return contract.SignalPlan{Action: contract.SignalActionAccept, Order: eval.Order, AuditPayload: eval.AuditPayload}, nil
-		}
-		res, err := e.st.Dequeue(ctx, callerID, contractID, now, tradeDate, decider)
-		if err != nil {
-			return err
-		}
-		if res.Action == contract.SignalActionAccept && res.Plan.Order != nil {
-			if err := e.submitOrderLocked(ctx, b, c0, res.Plan.Order, now); err != nil {
-				e.log.Error("dequeue submit result error", "error", err, "order_id", res.Plan.Order.OrderID)
+			if !tradingDay {
+				return nil
+			}
+			calOK, calErr := e.calendarAvailable(ctx, now)
+			if calErr != nil {
+				return calErr
+			}
+			if !calOK {
+				return nil
+			}
+			if !market.IsTradingSession(now) {
+				return nil
+			}
+			eval, err := e.evaluateSignal(ctx, b, c0.Spec, head.Kind, now, tradeDate)
+			if err != nil {
+				return err
+			}
+			// Recompute time right before committing the dequeue decision.
+			now = e.clk.Now().UTC()
+			tradeDate = market.BeijingDate(now)
+			tradingDay, tdErr = e.st.IsTradingDay(ctx, market.DateOnly(now))
+			if tdErr != nil {
+				return tdErr
+			}
+			calOK, calErr = e.calendarAvailable(ctx, now)
+			if calErr != nil {
+				return calErr
+			}
+			orderTradeDate := tradeDate
+			if eval.Order != nil {
+				orderTradeDate = eval.Order.TradeDate
+			}
+			decider := func(facts contract.SignalFacts, h store.SignalRow) (contract.SignalPlan, error) {
+				if h.SignalID != head.SignalID || h.Kind != head.Kind {
+					return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+				}
+				c := facts.Contract
+				if h.ExpiresAt != nil && !facts.Now.Before(*h.ExpiresAt) {
+					return contract.SignalPlan{Action: contract.SignalActionDrop, ReasonCode: contract.ReasonContractNotActive, Reason: "signal expired"}, nil
+				}
+				if c.Status.Terminal() {
+					return contract.SignalPlan{Action: contract.SignalActionDrop, Reason: "contract ended"}, nil
+				}
+				if !facts.Now.Before(c.Spec.ValidUntil) {
+					return contract.SignalPlan{Action: contract.SignalActionDrop, Reason: "contract expired"}, nil
+				}
+				if c.ReachedMaxDays(facts.ExecutedDays, facts.TradeDate, c.LastExecTradeDate) {
+					return contract.SignalPlan{Action: contract.SignalActionDrop, Reason: "contract max_days reached"}, nil
+				}
+				if c.Status != contract.ContractActive {
+					return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+				}
+				if !market.IsTradingSession(facts.Now) {
+					return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+				}
+				if !tradingDay || !calOK {
+					return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+				}
+				if orderTradeDate != facts.TradeDate {
+					return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+				}
+				if !e.isSupportedSymbol(c.Spec.Symbol) {
+					return rejectPlan(contract.ReasonUnsupportedSymbol, ""), nil
+				}
+				if !directionMatches(c.Spec.Type, h.Kind) {
+					return rejectPlan(contract.ReasonDirectionMismatch, ""), nil
+				}
+				if exhausted, code := c.QuotaExhausted(facts.Accepted, facts.Daily); exhausted {
+					return rejectPlan(code, ""), nil
+				}
+				if facts.Inflight > 0 || facts.Unknown > 0 {
+					return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+				}
+				if eval.RejectCode != "" {
+					switch eval.RejectCode {
+					case contract.ReasonAccountOffline, contract.ReasonBrokerUnavailable, contract.ReasonQuoteUnavailable, contract.ReasonCalendarUnavailable:
+						return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+					default:
+						plan := rejectPlan(eval.RejectCode, eval.RejectReason)
+						plan.AuditPayload = eval.AuditPayload
+						return plan, nil
+					}
+				}
+				if eval.Order == nil {
+					return contract.SignalPlan{Action: contract.SignalActionKeep}, nil
+				}
+				return contract.SignalPlan{Action: contract.SignalActionAccept, Order: eval.Order, AuditPayload: eval.AuditPayload}, nil
+			}
+			res, err := e.st.Dequeue(ctx, callerID, contractID, now, tradeDate, decider)
+			if err != nil {
+				return err
+			}
+			switch res.Action {
+			case contract.SignalActionAccept:
+				if res.Plan.Order != nil {
+					if serr := e.submitOrderLocked(ctx, b, c0, res.Plan.Order, now); serr != nil {
+						e.log.Error("dequeue submit result error", "error", serr, "order_id", res.Plan.Order.OrderID)
+					}
+				}
+				return nil
+			case contract.SignalActionReject, contract.SignalActionDrop:
+				continue
+			default:
+				return nil
 			}
 		}
 		return nil
 	})
+	if withErr != nil {
+		e.log.Warn("dequeue failed", "contract_id", contractID, "error", withErr)
+	}
 }

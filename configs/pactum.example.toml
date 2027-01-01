@@ -100,7 +100,7 @@ addresses = ["tcp://finance-host:7709"]
 timeout = "5s"
 
 [data_sources.fuyao]
-base_url = "https://fuyao.example"
+base_url = "https://fuyao.aicubes.cn"
 timeout = "10s"
 
 [ocr]

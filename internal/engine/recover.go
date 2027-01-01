@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/zsmatrix62/rs-pactum/internal/broker"
@@ -11,6 +12,10 @@ import (
 )
 
 func (e *Engine) recoverAccount(ctx context.Context, key contract.AccountKey) bool {
+	if !e.beginRecovery(key) {
+		return false
+	}
+	defer e.endRecovery(key)
 	state, err := e.acct.AutoLogin(ctx, key)
 	if err != nil {
 		e.log.Warn("startup account login failed", "account_key", key, "error", err)
@@ -23,6 +28,8 @@ func (e *Engine) recoverAccount(ctx context.Context, key contract.AccountKey) bo
 		e.log.Warn("startup reconcile failed", "account_key", key, "error", err)
 		return false
 	}
+	e.sweepTerminalCancels(ctx, key)
+	e.dispatchQueuedForAccount(ctx, key, true)
 	e.markRecovered(key)
 	return true
 }
@@ -38,21 +45,37 @@ func (e *Engine) reconcileAccountStartup(ctx context.Context, key contract.Accou
 	}
 	now := e.clk.Now().UTC()
 	return e.acct.WithBroker(ctx, key, func(b broker.Broker) error {
+		var firstErr error
 		for _, snap := range orders {
 			o, ferr := e.st.GetOrder(ctx, snap.OrderID)
 			if ferr != nil {
-				return ferr
+				if errors.Is(ferr, store.ErrNotFound) {
+					continue
+				}
+				e.log.Warn("startup reconcile get order failed", "error", ferr, "order_id", snap.OrderID)
+				if firstErr == nil {
+					firstErr = ferr
+				}
+				continue
 			}
 			if o.Status.Terminal() {
 				continue
 			}
 			if o.Status == contract.OrderPendingSubmit && o.SubmitStartedAt == nil {
-				_, _ = e.st.ReclaimStuckPendingSubmit(ctx, o.OrderID, now.Add(24*time.Hour), now)
+				if _, rerr := e.st.ReclaimStuckPendingSubmit(ctx, o.OrderID, now, now); rerr != nil {
+					e.log.Warn("startup reclaim pending submit failed", "error", rerr, "order_id", o.OrderID)
+					if firstErr == nil {
+						firstErr = rerr
+					}
+				}
 				continue
 			}
 			if o.BrokerOrderID != nil && *o.BrokerOrderID != "" {
 				if err := e.reconcileBoundOrder(ctx, b, o, now); err != nil {
 					e.log.Warn("reconcile bound order failed", "error", err, "order_id", o.OrderID)
+					if firstErr == nil {
+						firstErr = err
+					}
 				}
 				continue
 			}
@@ -61,13 +84,19 @@ func (e *Engine) reconcileAccountStartup(ctx context.Context, key contract.Accou
 			}
 			bound, berr := e.st.BoundBrokerOrderIDs(ctx, key)
 			if berr != nil {
-				return berr
+				if firstErr == nil {
+					firstErr = berr
+				}
+				continue
 			}
 			if err := e.reconcileUnboundOrder(ctx, b, o, bound, now); err != nil {
 				e.log.Warn("reconcile unbound order failed", "error", err, "order_id", o.OrderID)
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
-		return nil
+		return firstErr
 	})
 }
 
@@ -88,10 +117,10 @@ func (e *Engine) reconcileBoundOrder(ctx context.Context, b broker.Broker, o sto
 	}
 	list, err := b.Orders(ctx, q)
 	if err != nil {
-		return nil // keep existing state; retry later
+		return err
 	}
 	if !list.Complete {
-		return nil
+		return ErrOrderListIncomplete
 	}
 	ro := findRemoteOrder(list.Items, *o.BrokerOrderID, o)
 	if ro == nil {
@@ -121,8 +150,11 @@ func (e *Engine) reconcileUnboundOrder(ctx context.Context, b broker.Broker, o s
 		}
 	}
 	list, err := b.Orders(ctx, q)
-	if err != nil || !list.Complete {
-		return nil
+	if err != nil {
+		return err
+	}
+	if !list.Complete {
+		return ErrOrderListIncomplete
 	}
 	start := time.Time{}
 	if o.SubmitStartedAt != nil {
@@ -166,7 +198,7 @@ func (e *Engine) reconcileUnboundOrder(ctx context.Context, b broker.Broker, o s
 			bid := ro.Ref.ID
 			return e.st.ApplyOrderUpdate(ctx, store.OrderUpdateInput{OrderID: o.OrderID, Now: now, NewStatus: contract.OrderUnknown, FilledQty: &o.FilledQty, BrokerOrderID: &bid, EventType: contract.EventOrderUnknown, PreserveContractStatus: o.Status == contract.OrderUnknown})
 		}
-		return e.applyRemoteOrderLocked(ctx, "", contract.Contract{}, o, &ro, o.Status == contract.OrderUnknown, now)
+		return e.applyRemoteOrderLocked(ctx, b, o, &ro, o.Status == contract.OrderUnknown, now)
 	}
 	if o.Status != contract.OrderUnknown {
 		return e.st.ApplyOrderUpdate(ctx, store.OrderUpdateInput{OrderID: o.OrderID, Now: now, NewStatus: contract.OrderUnknown, FilledQty: &o.FilledQty, EventType: contract.EventOrderUnknown, PreserveContractStatus: false})

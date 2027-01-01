@@ -148,6 +148,16 @@ func TestAPIErrorsStrictAndHealth(t *testing.T) {
 	_ = json.Unmarshal(b, &errBody)
 }
 
+func TestRouteTimeoutCoversAuthentication(t *testing.T) {
+	ts, key, _ := newAPITest(t, func(cfg *config.Config) {
+		cfg.HTTP.RouteTimeouts.Default = config.Duration(time.Nanosecond)
+	})
+	resp, b := doReq(t, "GET", ts.URL+"/v1/contracts", key, "", nil)
+	if resp.StatusCode != http.StatusGatewayTimeout || !strings.Contains(string(b), "REQUEST_TIMEOUT") {
+		t.Fatalf("expected timeout from auth path, status=%d body=%s", resp.StatusCode, b)
+	}
+}
+
 func TestAPIRateLimit(t *testing.T) {
 	ts, key, _ := newAPITest(t, func(cfg *config.Config) {
 		cfg.HTTP.RateLimit.CallerBurst = 1

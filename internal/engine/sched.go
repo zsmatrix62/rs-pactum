@@ -18,7 +18,8 @@ func (e *Engine) Start(parent context.Context) error {
 	e.cancel = cancel
 	e.rootCtx = runCtx
 	e.ready.Store(true)
-	e.safeGo("recover", func() { e.recoverLoop(runCtx, rows) })
+	e.safeGo("recover_initial", func() { e.recoverInitial(runCtx, rows) })
+	e.safeGo("recover", func() { e.recoverLoop(runCtx) })
 	e.safeGo("calendar", func() { e.calendarLoop(runCtx) })
 	e.safeGo("scan", func() { e.scanLoop(runCtx) })
 	e.safeGo("order_poll", func() { e.orderPollLoop(runCtx) })
@@ -35,16 +36,19 @@ func (e *Engine) Stop() {
 	e.wg.Wait()
 }
 
-func (e *Engine) recoverLoop(ctx context.Context, rows []storeAccountRow) {
+func (e *Engine) recoverInitial(ctx context.Context, rows []storeAccountRow) {
 	for _, row := range rows {
 		if ctx.Err() != nil {
 			return
 		}
-		if row.LoginLockedAt != nil {
+		if row.LoginLockedAt != nil || e.isRecovered(row.AccountKey) {
 			continue
 		}
 		e.recoverAccount(ctx, row.AccountKey)
 	}
+}
+
+func (e *Engine) recoverLoop(ctx context.Context) {
 	ticker := e.clk.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -68,11 +72,19 @@ func (e *Engine) recoverLoop(ctx context.Context, rows []storeAccountRow) {
 					continue
 				}
 				if st.Status == broker.SessionOnline {
-					if err := e.reconcileAccountStartup(ctx, row.AccountKey); err != nil {
+					if !e.beginRecovery(row.AccountKey) {
+						continue
+					}
+					err := e.reconcileAccountStartup(ctx, row.AccountKey)
+					if err != nil {
+						e.endRecovery(row.AccountKey)
 						e.log.Warn("startup reconcile retry failed", "account_key", row.AccountKey, "error", err)
 						continue
 					}
+					e.sweepTerminalCancels(ctx, row.AccountKey)
+					e.dispatchQueuedForAccount(ctx, row.AccountKey, true)
 					e.markRecovered(row.AccountKey)
+					e.endRecovery(row.AccountKey)
 					continue
 				}
 				switch st.OfflineReason {

@@ -111,7 +111,7 @@ internal/engine/
 4. **队列优先检查**：若该契约队列非空（`queue_status=queued`）：新信号按 `05` 处理（有在途且 `queue` → 入队尾；无在途但队列非空 → 新信号入队尾并触发队首出队，不插队；`reject` 且有在途 → 拒绝）。
 5. **受理事务（账户锁内短事务）**：锁序 `pctm_callers`（事件序号）→ `pctm_contracts` 行 → `orders/signals`；当前读重校验状态/方向/额度（`max_count`/`daily_max_count`/`max_days`，从 `pctm_orders` 当前读统计）/在途策略/队列状态；通过则插入 `signals(result=accepted)`、`orders(pending_submit, trade_date)`、`signal.accepted`、审计；入队则 `result=queued, queue_status=queued, queue_seq` + 事件；拒绝写 `signals(rejected, reason_code)` + 事件/审计，不建单不扣次。唯一键冲突回滚后回读原回执。
 6. **提交券商（仍持账户锁、事务外）**：
-   - **提交开始条件更新（短事务）**：`UPDATE orders SET submit_started_at=now WHERE order_id=? AND status='pending_submit' AND submit_started_at IS NULL`；影响 0 行（已被终止/到期取消或其它终结）→ 立即中止，不向券商发单。
+   - **提交开始条件更新（短事务）**：锁序 `pctm_callers` → `pctm_contracts` → `pctm_orders`，校验契约非终态后 `UPDATE orders SET submit_started_at=now WHERE order_id=? AND status='pending_submit' AND submit_started_at IS NULL`；契约已终态或影响 0 行 → 立即中止，不向券商发单。
    - 调用 `broker.Submit`：**在同一账户锁内使用独立 context（`context.WithoutCancel` + 提交超时默认 20s，不继承请求取消）**，校验→受理→提交→结果事务全程不释放账户锁（避免另一契约用旧快照通过校验双双下单）；结果事务写 `submit_ended_at` 并按下表推进：
 
 | Submit 结果 | 订单/契约推进 |
@@ -124,7 +124,7 @@ internal/engine/
 | error `MaybeSent=false`（`InvalidInput`/会话过期重登后仍失败等明确未受理） | `rejected`；契约按 04 推进 |
 | 成交类推进 | EMTL fills 按 `(order_id,trade_id)` 去重累加；妙想 `OrderReportsComplete=false` 不调 `Trades`，按委托行累计量/价覆盖 |
 
-   - **结果事务同时完成契约推进**：基础契约提交结果确定即 `completed`（不等成交）；`repeat_*` 第 `max_count` 次结果确定→`completed`；额度用尽终态同事务删方向占用、清队列（`dropped`）并写事件/审计；`unknown` 时 `active→paused`（存在 unknown 委托，不因额度用尽 completed）；`expired/terminated` 时已发出的在途按规则撤单、未写 `submit_started_at` 的 `pending_submit` 置 `canceled`；终态/控制路径同样遵守先账户锁再短 DB 事务、锁序 `callers→contracts→orders/signals`。
+   - **结果事务同时完成契约推进**：基础契约提交结果确定即 `completed`（不等成交）；`repeat_*` 第 `max_count` 次结果确定→`completed`；额度用尽终态同事务删方向占用、清队列（`dropped`）并写事件/审计；`unknown` 时 `active→paused`（存在 unknown 委托，不因额度用尽 completed）；`expired/terminated` 时已发出的在途按规则撤单、未写 `submit_started_at` 的 `pending_submit` 置 `canceled`；撤单失败/崩溃窗口由周期扫描对 `terminated/expired` 合约的非终态订单按 `cancel_retry_cooldown` 重试收敛（`completed` 合约的在途单继续跟踪，不自动撤）；终态/控制路径同样遵守先账户锁再短 DB 事务、锁序 `callers→contracts→orders/signals`。
 7. **失败路径**：2–3 步失败写 `signals(rejected)` + 事件/审计，不建单不扣次；订单创建后的失败按上表 MaybeSent 语义处理。
 8. **出队独立流程**（不重新插入信号）：
    - 触发：委托终态、契约恢复、控制操作、启动、扫描/提交后提示；
@@ -141,13 +141,13 @@ internal/engine/
 
 ### 调度与定时任务（单调度 goroutine + 有界 worker；分层节拍；DB 即事实）
 
-- 调度器只按时间产生触发事件、不直接写库；worker 池大小可配置；按账户/订单键合并重复触发；**错过 tick 丢弃不堆积**；事务提交后才异步投递到期提示（`next_due` 仅内存提示，重启重建）；定期扫描兜底。
+- 调度器只按时间产生触发事件、不直接写库；`worker_count` 已校验保留（当前实现为单调度 goroutine 顺序处理，并发 worker 池为后续优化项）；按账户/订单键合并重复触发；**错过 tick 丢弃不堆积**；事务提交后才异步投递到期提示（`next_due` 仅内存提示，重启重建）；定期扫描兜底。
 - **1s 盯单 tick**（可配置）：交易时段内对 `submitted/partially_filled` 按账户派发查询（`next_poll_at` 单飞）；受 `RateLimited.RetryAfter` 推迟；**不包含 `unknown` 只读核对**。
 - **`cancel_after_seconds`**：即时计算——以 `orders.submitted_at`（券商受理/记 `submitted` 时写入，含 EMTL 仅 `Wtbh`）起始，调 `market.TradeSecondsBetween` 只计当日 `trade_date` 的 `[09:30,11:30)` 与 `[13:00,14:57)`，午休/夜间/周末/收盘集合竞价不计、跨日不累加；`paused` 不停表。到点且未全部成交发撤单：
   - 撤单无幂等键：所有撤单只经账户锁/订单条件串行，下单记录 `orders.cancel_last_attempt_at`；重试前先查询委托状态（仍非终态才再发），同一冷却窗口内不重复发；
   - 到点落在 14:57–15:00 收盘集合竞价或非交易时段：不在该时段发撤单，等 15:00 后/下一可用时段按券商规则处理，若当日不可撤则交收盘核对/券商日终收敛。
 - **15:00 收盘核对**：改为**幂等可扫描条件**——北京时间 ≥15:00 时，对每个账户查 `trade_date=今日` 且已写 `submit_started_at` 的非终态委托，用当日委托列表核对一次（已撤/失效→`canceled`；查无/无法判定→`unknown`；成交量取 `Cjsl`）；每次扫描可重复执行，终态迁移幂等；账户 offline 时按账户延后。启动时对 `trade_date<今日` 的非终态补做；`pending_submit` 且 `submit_started_at` 为空不参与核对（直接 `canceled`）。`Wtrq` 回查补齐由 1s 轮询在 15:00 前驱动，仍未补齐→`unknown`。
-- **定期扫描（默认 5s，可配置）**：`valid_until` 到期（无 `unknown` 委托的契约）、`max_days` 日终结算（同样排除存在 `unknown` 委托的契约）、排队 `expires_at` 丢弃（含 `paused` 契约队列，**不依赖券商、不延后**）、触发队列出队检查、**回收卡住的 `pending_submit`**（`submit_started_at` 为空且超过默认 60s 阈值/可配置 → 账户锁→契约行锁内条件置 `canceled`，不提交、计次不退，写事件/审计并按 04 推进契约）、唯一命中补齐 `Wtrq`。
+- **定期扫描（默认 5s，可配置）**：`valid_until` 到期（无 `unknown` 委托的契约）、`max_days` 日终结算（同样排除存在 `unknown` 委托的契约）、排队 `expires_at` 丢弃（含 `paused` 契约队列，**不依赖券商、不延后**）、触发队列出队检查（活跃契约按键集分页，避免暂停契约占满窗口）、**回收卡住的 `pending_submit`**（`submit_started_at` 为空且超过默认 60s 阈值/可配置 → 账户锁→契约行锁内条件置 `canceled`，不提交、计次不退，写事件/审计并按 04 推进契约）、**终态合约撤单/未启动回收收敛**、唯一命中补齐 `Wtrq`。
 - **已绑定 `broker_order_id` 的 `unknown` 只读核对**：独立节拍默认 15s（可配置），不自动解除契约 `paused`。
 - **日历刷新**：每日开盘前（默认 08:30，可配置）刷新 `fuyao`；启动时覆盖不足立即拉取；失败默认 5 分钟退避重试；缺当日/下一交易日或刷新失败 → fail-closed（拒绝创建契约/信号；在途盯单/撤单不受影响）；覆盖范围当年+次年。
 - **启动与就绪**：按 `recover.go`——读取运行所需状态（不常驻内存）→ 全部账户 `offline` → 逐账户解密自动登录（有界并发/失败退避）→ 登录成功即时核对/认领在途委托（置 `unknown` 同事务 `active→paused`）→ 到期/日终/队列扫描（**按账户 gating**：某账户登录成功并完成在途核对前，不参与该账户的出队/到期/日终扫描；offline 时仅该账户的到期/日终延后到核对后，其他账户不受影响）；HTTP `/readyz` 在**初始状态加载 + 恢复任务已启动**前为 false（不等待离线账户登录重试完成；登录/核对在后台重试）；未就绪/账户离线期间信号按 `ACCOUNT_OFFLINE` 等拒绝，不扣次。
@@ -156,7 +156,7 @@ internal/engine/
 ### 并发、幂等与崩溃一致性
 
 - 单实例 + MySQL 唯一约束/条件更新为最终防线；进程内不保存业务队列/定时状态为事实来源（DB 唯一事实，启动重建提示/按需查询）。
-- **锁序**：账户锁（`account`）→ `pctm_callers` 行（事件序号）→ `pctm_contracts` 行 → `orders/signals`；禁止持 DB 锁再等账户锁；提交开始用条件更新（`status=pending_submit AND submit_started_at IS NULL`）防止终止/到期后仍发单；结果事务与契约推进同事务。
+- **锁序**：账户锁（`account`）→ `pctm_callers` 行（事件序号）→ `pctm_contracts` 行 → `orders/signals`；禁止持 DB 锁再等账户锁；提交开始在事务内锁契约并校验非终态 + 条件更新（`status=pending_submit AND submit_started_at IS NULL`）防止终止/到期后仍发单；结果事务与契约推进同事务。
 - 防重复：唯一键、队列条件更新、订单合法来源状态条件更新、`pctm_callers` 行锁分配事件序号；影响 0 行记审计/告警；提交开始/结果必达迁移影响 0 行告警。
 - 防丢失：每个终态/恢复/控制/启动/扫描结束触发一次出队检查；定期扫描兜底；轮询单飞 + 退避；崩溃窗口由 DB 状态 + 启动恢复覆盖；worker 失败/panic 遗留的 `pending_submit` 由定期扫描回收 `canceled`。
 

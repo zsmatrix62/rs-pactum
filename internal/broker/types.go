@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -61,6 +62,9 @@ type Credential struct {
 
 func (c Credential) String() string   { return "***" }
 func (c Credential) GoString() string { return "***" }
+
+// LogValue redacts credentials in structured logs.
+func (c Credential) LogValue() slog.Value { return slog.StringValue("***") }
 
 type LoginRequest struct {
 	Credential  Credential

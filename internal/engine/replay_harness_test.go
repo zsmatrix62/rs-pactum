@@ -101,10 +101,7 @@ func openReplayStore(t *testing.T, clean bool) *store.Store {
 		testkit.TruncateAll(t, st)
 		return st
 	}
-	dsn := os.Getenv("PACTUM_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("integration: PACTUM_TEST_MYSQL_DSN not set")
-	}
+	dsn := testkit.TestDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	st, err := store.Open(ctx, dsn)

@@ -42,7 +42,7 @@ fp_v1 = "` + validKey + `"
 base_url = "tcp://127.0.0.1:7709"
 
 [data_sources.fuyao]
-base_url = "https://fuyao.example"
+base_url = "https://fuyao.aicubes.cn"
 `
 }
 

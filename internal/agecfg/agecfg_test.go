@@ -34,6 +34,25 @@ func TestReadIdentityFile(t *testing.T) {
 	}
 }
 
+func TestReadIdentityFileRejectsSymlink(t *testing.T) {
+	identity, _, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	target := dir + "/target.key"
+	if err := os.WriteFile(target, []byte(identity+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := dir + "/active.key"
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadIdentityFile(link); err == nil {
+		t.Fatal("symlinked identity must be rejected")
+	}
+}
+
 func TestRoundTripAndRewrap(t *testing.T) {
 	identity, recipient, err := GenerateKey()
 	if err != nil {

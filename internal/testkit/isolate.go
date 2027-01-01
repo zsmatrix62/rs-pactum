@@ -51,16 +51,14 @@ func isolatedTestDSN(ctx context.Context, baseDSN string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse PACTUM_TEST_ADMIN_DSN: %w", err)
 	}
-	baseCfg, err := mysql.ParseDSN(baseDSN)
-	if err != nil {
+	if _, err := mysql.ParseDSN(baseDSN); err != nil {
 		return "", fmt.Errorf("parse PACTUM_TEST_MYSQL_DSN: %w", err)
 	}
 	runID := sanitizeRunID(os.Getenv("PACTUM_TEST_RUN_ID"))
 	if runID == "run" {
 		runID = fmt.Sprintf("%d", time.Now().Unix())
 	}
-	tplName := "pactum_test_tpl_" + runID
-	childName := fmt.Sprintf("pactum_test_%s_w%d", runID, os.Getpid())
+	tplName, childName := testDBNames(runID, time.Now().Unix(), os.Getpid())
 
 	admin, err := sql.Open("mysql", adminCfg.FormatDSN())
 	if err != nil {
@@ -118,7 +116,11 @@ func isolatedTestDSN(ctx context.Context, baseDSN string) (string, error) {
 	if len(childTables) != len(tplTables) {
 		return "", fmt.Errorf("test database table count mismatch: template=%d child=%d", len(tplTables), len(childTables))
 	}
-	childCfg := *baseCfg
+	// CI's MySQL image only grants the base user on the service database
+	// (e.g. pactum_test), not on dynamically created child databases. The admin
+	// credentials created/migrated the template and child, so build the child
+	// DSN from adminCfg to guarantee privileges; local admin DSNs work the same way.
+	childCfg := *adminCfg
 	childCfg.DBName = childName
 	return childCfg.FormatDSN(), nil
 }
@@ -150,7 +152,7 @@ func cleanupOldTestDatabases(ctx context.Context, conn *sql.Conn, currentRunID s
 			ttl = d
 		}
 	}
-	rows, err := conn.QueryContext(ctx, "SHOW DATABASES LIKE 'pactum_test_%'")
+	rows, err := conn.QueryContext(ctx, showTestDatabasesSQL)
 	if err != nil {
 		return
 	}
@@ -164,29 +166,88 @@ func cleanupOldTestDatabases(ctx context.Context, conn *sql.Conn, currentRunID s
 	rows.Close()
 	cutoff := time.Now().Add(-ttl).Unix()
 	for _, name := range names {
-		if strings.Contains(name, "_tpl_"+currentRunID) || strings.Contains(name, "_"+currentRunID+"_") {
-			continue
-		}
-		rest := strings.TrimPrefix(name, "pactum_test_")
-		if strings.HasPrefix(rest, "tpl_") {
-			rest = strings.TrimPrefix(rest, "tpl_")
-		}
-		parts := strings.Split(rest, "_")
-		if len(parts) == 0 {
-			continue
-		}
-		ts, err := parseInt64(parts[len(parts)-1])
-		if err != nil || len(parts) < 2 {
-			// run IDs may not start with a timestamp; only clean timestamped names.
-			ts, err = parseInt64(parts[0])
-			if err != nil {
-				continue
-			}
-		}
-		if ts < cutoff {
+		if shouldDropTestDatabase(name, currentRunID, cutoff) {
 			_, _ = conn.ExecContext(ctx, "DROP DATABASE IF EXISTS `"+name+"`")
 		}
 	}
+}
+
+const showTestDatabasesSQL = "SHOW DATABASES LIKE 'pactum\\_test\\_%'"
+
+func testDBNames(runID string, unix int64, pid int) (tpl, child string) {
+	tpl = fmt.Sprintf("pactum_test_t%d_tpl_%s", unix, runID)
+	child = fmt.Sprintf("pactum_test_t%d_%s_w%d", unix, runID, pid)
+	return tpl, child
+}
+
+func parseUnixToken(s string) (int64, bool) {
+	if len(s) < 9 {
+		return 0, false
+	}
+	ts, err := parseInt64(s)
+	if err != nil {
+		return 0, false
+	}
+	return ts, true
+}
+
+func testDBTimestamp(name string) (int64, bool) {
+	rest, ok := strings.CutPrefix(name, "pactum_test_")
+	if !ok || rest == "" {
+		return 0, false
+	}
+	parts := strings.Split(rest, "_")
+	// New format: pactum_test_t<unix>_tpl_<runID> and pactum_test_t<unix>_<runID>_w<pid>.
+	if len(parts) >= 2 && strings.HasPrefix(parts[0], "t") {
+		if ts, ok := parseUnixToken(parts[0][1:]); ok {
+			return ts, true
+		}
+	}
+	// Legacy timestamped template/child (when PACTUM_TEST_RUN_ID was unset).
+	if parts[0] == "tpl" && len(parts) >= 2 {
+		if ts, ok := parseUnixToken(parts[1]); ok {
+			return ts, true
+		}
+	}
+	if len(parts) == 2 && strings.HasPrefix(parts[1], "w") {
+		if _, err := parseInt64(parts[1][1:]); err == nil {
+			if ts, ok := parseUnixToken(parts[0]); ok {
+				return ts, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func isCurrentRunDatabase(name, currentRunID string) bool {
+	if currentRunID == "" {
+		return false
+	}
+	if strings.HasSuffix(name, "_tpl_"+currentRunID) || strings.Contains(name, "_tpl_"+currentRunID+"_") {
+		return true
+	}
+	marker := "_" + currentRunID + "_w"
+	i := strings.Index(name, marker)
+	if i < 0 {
+		return false
+	}
+	suffix := name[i+len(marker):]
+	if suffix == "" {
+		return false
+	}
+	_, err := parseInt64(suffix)
+	return err == nil
+}
+
+func shouldDropTestDatabase(name, currentRunID string, cutoff int64) bool {
+	if isCurrentRunDatabase(name, currentRunID) {
+		return false
+	}
+	ts, ok := testDBTimestamp(name)
+	if !ok {
+		return false
+	}
+	return ts < cutoff
 }
 
 func parseInt64(s string) (int64, error) {
@@ -201,6 +262,22 @@ func parseInt64(s string) (int64, error) {
 		v = v*10 + int64(r-'0')
 	}
 	return v, nil
+}
+
+// TestDSN returns the isolated test database DSN for the current test process.
+// It runs isolation setup on first use so callers never read the base DSN before
+// the per-process child database exists. When the base DSN is missing it fails
+// if PACTUM_TEST_REQUIRE_DB=1 and skips otherwise.
+func TestDSN(t *testing.T) string {
+	t.Helper()
+	dsn := testDSN(t)
+	if dsn == "" {
+		if os.Getenv("PACTUM_TEST_REQUIRE_DB") == "1" {
+			t.Fatal("PACTUM_TEST_MYSQL_DSN is required in this environment")
+		}
+		t.Skip("integration: PACTUM_TEST_MYSQL_DSN not set")
+	}
+	return dsn
 }
 
 func testDSN(t *testing.T) string {

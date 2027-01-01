@@ -25,6 +25,11 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: vet
         run: go vet ./...
+      - name: vet integration e2e
+        run: go vet -tags integration ./test/e2e
+      - name: govulncheck (warning only)
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7
         with:
@@ -67,7 +72,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.0.40
         env:
           MYSQL_ROOT_PASSWORD: root
           MYSQL_ROOT_HOST: "%"
@@ -92,6 +97,8 @@ jobs:
           cache: true
       - name: integration tests (real MySQL, race, per-worker isolated DBs)
         run: go test -race -count=1 -p 1 -timeout 10m -coverprofile=coverage.out ./internal/contract ./internal/pricing ./internal/account ./internal/engine ./internal/store ./internal/api ./internal/market/... ./internal/broker/...
+      - name: miaoxiang full-flow API e2e (stubbed broker, no secrets)
+        run: go test -race -count=1 -tags integration -timeout 5m ./test/e2e -run '^TestMiaoxiangFullFlowAPIServer$'
       - name: coverage report (core >=80% warning)
         run: scripts/coverage_report.sh coverage.out coverage-summary.txt
       - name: upload coverage report

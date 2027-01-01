@@ -78,6 +78,7 @@ type Fake struct {
 	seq      int
 	blocks   map[Method]chan struct{}
 	nextFunc func(m Method, req any)
+	strict   bool
 }
 
 func New(kind broker.BrokerKind, caps broker.Capabilities) *Fake {
@@ -86,6 +87,18 @@ func New(kind broker.BrokerKind, caps broker.Capabilities) *Fake {
 
 func (f *Fake) Kind() broker.BrokerKind           { return f.kind }
 func (f *Fake) Capabilities() broker.Capabilities { return f.caps }
+
+// SetStrict makes calls with an empty script queue fail instead of
+// returning permissive defaults. Default behavior remains permissive.
+func (f *Fake) SetStrict(enabled bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.strict = enabled
+}
+
+func (f *Fake) unscriptedLocked(m Method) error {
+	return &broker.BrokerError{Kind: broker.ErrOther, RawSummary: "fake: no scripted " + string(m) + " response"}
+}
 
 func (f *Fake) SetState(s broker.SessionState) {
 	f.mu.Lock()
@@ -217,6 +230,8 @@ func (f *Fake) Login(ctx context.Context, req broker.LoginRequest) (broker.Sessi
 	if len(f.logins) > 0 {
 		r = f.logins[0]
 		f.logins = f.logins[1:]
+	} else if f.strict {
+		return broker.SessionState{}, f.unscriptedLocked(MethodLogin)
 	} else {
 		r = LoginResp{State: broker.SessionState{Status: broker.SessionOnline}}
 	}
@@ -238,6 +253,8 @@ func (f *Fake) Renew(ctx context.Context, req broker.RenewRequest) (broker.Sessi
 	if len(f.renews) > 0 {
 		r = f.renews[0]
 		f.renews = f.renews[1:]
+	} else if f.strict {
+		return broker.SessionState{}, f.unscriptedLocked(MethodRenew)
 	} else {
 		r = RenewResp{State: f.state}
 	}
@@ -259,6 +276,8 @@ func (f *Fake) Snapshot(ctx context.Context) (broker.AccountSnapshot, error) {
 	if len(f.snaps) > 0 {
 		r = f.snaps[0]
 		f.snaps = f.snaps[1:]
+	} else if f.strict {
+		return broker.AccountSnapshot{}, f.unscriptedLocked(MethodSnapshot)
 	} else {
 		r = SnapshotResp{Snap: broker.AccountSnapshot{}}
 	}
@@ -276,6 +295,8 @@ func (f *Fake) Orders(ctx context.Context, q broker.OrderQuery) (broker.OrderLis
 	if len(f.orders) > 0 {
 		r = f.orders[0]
 		f.orders = f.orders[1:]
+	} else if f.strict {
+		return broker.OrderList{}, f.unscriptedLocked(MethodOrders)
 	} else {
 		r = OrdersResp{List: broker.OrderList{Complete: true}}
 	}
@@ -293,6 +314,8 @@ func (f *Fake) Trades(ctx context.Context, q broker.TradeQuery) (broker.TradeLis
 	if len(f.trades) > 0 {
 		r = f.trades[0]
 		f.trades = f.trades[1:]
+	} else if f.strict {
+		return broker.TradeList{}, f.unscriptedLocked(MethodTrades)
 	} else {
 		r = TradesResp{List: broker.TradeList{Complete: true}}
 	}
@@ -310,6 +333,8 @@ func (f *Fake) Submit(ctx context.Context, req broker.OrderRequest) (broker.Subm
 	if len(f.submits) > 0 {
 		r = f.submits[0]
 		f.submits = f.submits[1:]
+	} else if f.strict {
+		return broker.SubmitResult{}, f.unscriptedLocked(MethodSubmit)
 	} else {
 		r = SubmitResp{Result: broker.SubmitResult{Outcome: broker.SubmitAccepted, Ref: broker.OrderRef{ID: "fake-1", Symbol: req.Symbol}}}
 	}
@@ -327,6 +352,8 @@ func (f *Fake) Cancel(ctx context.Context, ref broker.OrderRef) (broker.CancelRe
 	if len(f.cancels) > 0 {
 		r = f.cancels[0]
 		f.cancels = f.cancels[1:]
+	} else if f.strict {
+		return broker.CancelResult{}, f.unscriptedLocked(MethodCancel)
 	} else {
 		r = CancelResp{Result: broker.CancelResult{Outcome: broker.CancelSubmitted}}
 	}

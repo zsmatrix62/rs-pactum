@@ -216,13 +216,7 @@ func (e *e2eStack) do(t *testing.T, method, path, body, apiKey string) (int, []b
 }
 
 func TestMiaoxiangFullFlowAPIServer(t *testing.T) {
-	dsn := os.Getenv("PACTUM_TEST_MYSQL_DSN")
-	if dsn == "" {
-		if os.Getenv("PACTUM_TEST_REQUIRE_DB") == "1" {
-			t.Fatal("PACTUM_TEST_MYSQL_DSN is required")
-		}
-		t.Skip("integration: PACTUM_TEST_MYSQL_DSN not set")
-	}
+	dsn := testkit.TestDSN(t)
 	apiKey := "e2e-miaoxiang-api-key"
 	now := time.Date(2026, 12, 31, 10, 0, 0, 0, market.BeijingLocation())
 	fake := newMXFakeServer(apiKey, now)

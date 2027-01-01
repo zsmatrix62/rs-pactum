@@ -80,6 +80,11 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
+	if s.engine != nil {
+		if rerr := s.engine.AccountReady(r.Context(), row.AccountKey); rerr != nil {
+			s.log.Warn("account ready reconciliation failed", "account_key", row.AccountKey, "error", rerr)
+		}
+	}
 	status := s.acct.State(row.AccountKey)
 	code := http.StatusOK
 	if created {

@@ -54,17 +54,20 @@ var routes = []routeSpec{
 }
 
 type Server struct {
-	cfg     config.Config
-	engine  *engine.Engine
-	acct    *account.Service
-	st      *store.Store
-	clk     clock.Clock
-	log     *slog.Logger
-	limiter *RateLimiter
-	proxies trustedProxyConfig
-	httpSrv *http.Server
-	mu      sync.Mutex
-	dbOK    atomic.Bool
+	cfg        config.Config
+	engine     *engine.Engine
+	acct       *account.Service
+	st         *store.Store
+	clk        clock.Clock
+	log        *slog.Logger
+	limiter    *RateLimiter
+	proxies    trustedProxyConfig
+	httpSrv    *http.Server
+	mu         sync.Mutex
+	dbOK       atomic.Bool
+	activeMu   sync.Mutex
+	active     int
+	activeZero chan struct{}
 }
 
 func NewServer(cfg config.Config, eng *engine.Engine, acct *account.Service, st *store.Store, clk clock.Clock, logger *slog.Logger) *Server {
@@ -108,6 +111,42 @@ func (s *Server) StartHealth(ctx context.Context) {
 
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
 
+func (s *Server) beginRequest() {
+	s.activeMu.Lock()
+	if s.active == 0 {
+		s.activeZero = make(chan struct{})
+	}
+	s.active++
+	s.activeMu.Unlock()
+}
+
+func (s *Server) endRequest() {
+	s.activeMu.Lock()
+	s.active--
+	if s.active == 0 && s.activeZero != nil {
+		close(s.activeZero)
+	}
+	s.activeMu.Unlock()
+}
+
+// Wait blocks until all in-flight HTTP handlers finish or ctx is done.
+func (s *Server) Wait(ctx context.Context) error {
+	for {
+		s.activeMu.Lock()
+		if s.active == 0 {
+			s.activeMu.Unlock()
+			return nil
+		}
+		ch := s.activeZero
+		s.activeMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 type reqInfo struct {
 	id       string
 	callerID string
@@ -136,6 +175,8 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	s.beginRequest()
+	defer s.endRequest()
 	start := time.Now()
 	info := &reqInfo{id: randomRequestID()}
 	ctx := context.WithValue(r.Context(), reqInfoKey{}, info)
@@ -167,6 +208,19 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/")
 		s.handleHealth(rec, r, name)
 		return
+	}
+	// Route-level timeout applies from here on, including authentication DB lookups.
+	timeout := s.cfg.HTTP.RouteTimeouts.Default.D()
+	if match != nil && match.name == "account_create" {
+		timeout = s.cfg.HTTP.RouteTimeouts.Login.D()
+	} else if match != nil && match.name == "signal_send" {
+		timeout = s.cfg.HTTP.RouteTimeouts.Signal.D()
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+		r = r.WithContext(ctx)
 	}
 	if match != nil && match.name == "" {
 		// Path exists with other methods; auth still runs first unless path is outside /v1.
@@ -231,19 +285,6 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r.Body = http.MaxBytesReader(rec, r.Body, s.cfg.HTTP.Limits.BodyBytes)
-	// Route-level timeout.
-	timeout := s.cfg.HTTP.RouteTimeouts.Default.D()
-	if match.name == "account_create" {
-		timeout = s.cfg.HTTP.RouteTimeouts.Login.D()
-	} else if match.name == "signal_send" {
-		timeout = s.cfg.HTTP.RouteTimeouts.Signal.D()
-	}
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(r.Context(), timeout)
-		defer cancel()
-		r = r.WithContext(ctx)
-	}
 	if err := s.dispatch(rec, r, match); err != nil {
 		if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 			err = context.DeadlineExceeded
@@ -343,6 +384,9 @@ func (s *Server) authenticate(r *http.Request) (contract.CallerID, error) {
 	hash := sha256.Sum256([]byte(parts[1]))
 	caller, err := s.st.CallerByAPIKeyHash(r.Context(), hash)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			return "", context.DeadlineExceeded
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			return "", newAPIError(http.StatusUnauthorized, "UNAUTHENTICATED", "unauthenticated")
 		}

@@ -61,6 +61,17 @@ type systemClock struct{}
 
 func (systemClock) Now() time.Time { return time.Now() }
 
+type connSlot struct {
+	mu     sync.Mutex
+	conn   net.Conn
+	closed bool
+}
+
+type securityInfoCacheEntry struct {
+	info      market.SecurityInfo
+	expiresAt time.Time
+}
+
 // Client is a TDX quote/security-info client implementing market.QuoteSource.
 type Client struct {
 	addrErr   error
@@ -71,33 +82,43 @@ type Client struct {
 	store     EndpointStore
 	seeds     []EndpointSeed
 
-	mu           sync.Mutex
-	endpoints    []Endpoint
-	loaded       bool
-	lastLoad     time.Time
-	seeded       bool
-	conns        map[string]net.Conn
+	reloadMu  sync.Mutex
+	mu        sync.Mutex
+	endpoints []Endpoint
+	loaded    bool
+	lastLoad  time.Time
+	seeded    bool
+	reloading bool
+
+	// conns holds per-endpoint slots; each slot's mutex serializes requests on
+	// that endpoint without blocking other endpoints.
+	conns        map[string]*connSlot
 	nextEndpoint int
+
+	infoMu    sync.Mutex
+	infoCache map[string]securityInfoCacheEntry
 }
 
 // New constructs a TDX client. Invalid configuration is reported on first use.
 func New(cfg Config) *Client {
 	c := &Client{
 		clock:     cfg.Clock,
-		dialer:    cfg.Dialer,
 		timeout:   cfg.Timeout,
 		handshake: handshakeCommands(cfg.Handshake),
 		store:     cfg.Store,
-		conns:     make(map[string]net.Conn),
+		conns:     make(map[string]*connSlot),
+		infoCache: make(map[string]securityInfoCacheEntry),
 	}
 	if c.clock == nil {
 		c.clock = systemClock{}
 	}
-	if c.dialer == nil {
-		c.dialer = &net.Dialer{}
-	}
 	if c.timeout <= 0 {
 		c.timeout = defaultTimeout
+	}
+	if cfg.Dialer != nil {
+		c.dialer = cfg.Dialer
+	} else {
+		c.dialer = &net.Dialer{Timeout: c.timeout, KeepAlive: 30 * time.Second}
 	}
 	seeds, err := resolveClientSeeds(cfg)
 	if err != nil {
@@ -256,7 +277,10 @@ func (c *Client) ready() error {
 	if c.addrErr != nil {
 		return c.addrErr
 	}
-	if c.store == nil && len(c.endpoints) == 0 && len(c.seeds) == 0 {
+	c.mu.Lock()
+	empty := c.store == nil && len(c.endpoints) == 0 && len(c.seeds) == 0
+	c.mu.Unlock()
+	if empty {
 		return fmt.Errorf("%w: no address configured", ErrConfig)
 	}
 	return nil
@@ -341,6 +365,9 @@ func (c *Client) SecurityInfo(ctx context.Context, symbol string) (market.Securi
 	if err != nil {
 		return market.SecurityInfo{}, err
 	}
+	if cached, ok := c.cachedSecurityInfo(symbol); ok {
+		return cached, nil
+	}
 	rec, err := c.findSecurity(ctx, hdr.market, hdr.code)
 	if err != nil {
 		return market.SecurityInfo{}, err
@@ -352,14 +379,54 @@ func (c *Client) SecurityInfo(ctx context.Context, symbol string) (market.Securi
 	if math.IsNaN(preClose) || math.IsInf(preClose, 0) || preClose <= 0 || preClose > math.MaxInt64 {
 		return market.SecurityInfo{}, fmt.Errorf("%w: security %s has invalid previous close", ErrMissingField, symbol)
 	}
-	return market.SecurityInfo{
+	info := market.SecurityInfo{
 		Symbol:        symbol,
 		Board:         boardFor(hdr.suffix, hdr.code),
 		TickCents:     tickCents(rec.decimalPoint),
 		IsST:          isSTName(rec.name),
 		PreCloseCents: int64(preClose),
 		Name:          rec.name,
-	}, nil
+	}
+	c.cacheSecurityInfo(symbol, info)
+	return info, nil
+}
+
+func (c *Client) cachedSecurityInfo(symbol string) (market.SecurityInfo, bool) {
+	now := c.clock.Now()
+	c.infoMu.Lock()
+	defer c.infoMu.Unlock()
+	entry, ok := c.infoCache[symbol]
+	if !ok {
+		return market.SecurityInfo{}, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(c.infoCache, symbol)
+		return market.SecurityInfo{}, false
+	}
+	return entry.info, true
+}
+
+func (c *Client) cacheSecurityInfo(symbol string, info market.SecurityInfo) {
+	now := c.clock.Now()
+	c.infoMu.Lock()
+	defer c.infoMu.Unlock()
+	if c.infoCache == nil {
+		c.infoCache = make(map[string]securityInfoCacheEntry)
+	}
+	if len(c.infoCache) >= securityInfoCacheMax {
+		for key, entry := range c.infoCache {
+			if !now.Before(entry.expiresAt) {
+				delete(c.infoCache, key)
+			}
+		}
+		for key := range c.infoCache {
+			if len(c.infoCache) < securityInfoCacheMax {
+				break
+			}
+			delete(c.infoCache, key)
+		}
+	}
+	c.infoCache[symbol] = securityInfoCacheEntry{info: info, expiresAt: now.Add(securityInfoCacheTTL)}
 }
 
 func (c *Client) findSecurity(ctx context.Context, mk uint8, code string) (rawSecurity, error) {
@@ -487,93 +554,168 @@ func (c *Client) exchange(ctx context.Context, packet []byte, allowEmpty bool) (
 	if err := ctx.Err(); err != nil {
 		return nil, ctxError(err)
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if err := c.reloadEndpointsLocked(ctx, false); err != nil {
+	if err := c.reloadEndpoints(ctx, false); err != nil {
 		return nil, err
 	}
-	if c.conns == nil {
-		c.conns = make(map[string]net.Conn)
-	}
-	order := c.candidateIndicesLocked(c.clock.Now())
-	if len(order) == 0 {
+	addrs := c.selectCandidateAddrs(c.clock.Now())
+	if len(addrs) == 0 {
 		return nil, fmt.Errorf("%w: no tdx server available", ErrDial)
 	}
+	exchangeCtx, cancel := context.WithTimeout(ctx, time.Duration(exchangeBudgetMultiplier)*c.timeout)
+	defer cancel()
 	var lastErr error
-	for _, idx := range order {
+	for i, addr := range addrs {
 		if ctx.Err() != nil {
 			return nil, ctxError(ctx.Err())
 		}
-		if idx < 0 || idx >= len(c.endpoints) {
-			continue
+		if exchangeCtx.Err() != nil {
+			break
 		}
-		addr := c.endpoints[idx].Address
-		if n := len(c.endpoints); n > 0 {
-			c.nextEndpoint = (idx + 1) % n
+		if i > 0 {
+			c.advanceCursor(addr)
 		}
 		attemptStart := time.Now()
-		if conn := c.conns[addr]; conn != nil {
-			body, err := c.roundTrip(ctx, conn, packet, allowEmpty)
-			if err == nil {
-				c.markSuccessLocked(ctx, idx, elapsedMS(attemptStart), c.clock.Now())
-				return body, nil
-			}
-			c.closeConnLocked(addr)
-			if ctx.Err() != nil {
-				return nil, ctxError(ctx.Err())
-			}
-			lastErr = err
-			if isFramingError(err) || errors.Is(err, ErrTimeout) {
-				c.markFailureLocked(ctx, idx, err, c.clock.Now())
-				continue
-			}
-		}
-		conn, err := c.dial(ctx, addr)
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, ctxError(ctx.Err())
-			}
-			c.markFailureLocked(ctx, idx, err, c.clock.Now())
-			continue
-		}
-		body, err := c.roundTrip(ctx, conn, packet, allowEmpty)
+		attemptCtx, cancelAttempt := context.WithTimeout(exchangeCtx, c.timeout)
+		body, err := c.tryEndpoint(attemptCtx, addr, packet, allowEmpty)
+		cancelAttempt()
 		if err == nil {
-			c.conns[addr] = conn
-			c.markSuccessLocked(ctx, idx, elapsedMS(attemptStart), c.clock.Now())
+			c.markSuccess(ctx, addr, elapsedMS(attemptStart), c.clock.Now())
 			return body, nil
 		}
-		_ = conn.Close()
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, ctxError(ctx.Err())
 		}
-		c.markFailureLocked(ctx, idx, err, c.clock.Now())
+		c.markFailure(ctx, addr, err, c.clock.Now())
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("%w: no tdx server available", ErrDial)
 	}
+	if exErr := exchangeCtx.Err(); exErr != nil && ctx.Err() == nil {
+		return nil, ctxError(exErr)
+	}
 	return nil, lastErr
 }
 
-func (c *Client) closeConnLocked(addr string) {
-	if conn, ok := c.conns[addr]; ok {
+func (c *Client) slotFor(addr string) *connSlot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conns == nil {
+		c.conns = make(map[string]*connSlot)
+	}
+	slot := c.conns[addr]
+	if slot == nil {
+		slot = &connSlot{}
+		c.conns[addr] = slot
+	}
+	return slot
+}
+
+func (c *Client) tryEndpoint(ctx context.Context, addr string, packet []byte, allowEmpty bool) ([]byte, error) {
+	slot := c.slotFor(addr)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if slot.closed {
+		return nil, fmt.Errorf("%w: endpoint %s connection slot closed", ErrDisconnected, addr)
+	}
+	if slot.conn != nil {
+		body, err := c.roundTrip(ctx, slot.conn, packet, allowEmpty)
+		if err == nil {
+			return body, nil
+		}
+		_ = slot.conn.Close()
+		slot.conn = nil
+		if isFramingError(err) || errors.Is(err, ErrTimeout) {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctxError(ctx.Err())
+		}
+	}
+	conn, err := c.dial(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	body, err := c.roundTrip(ctx, conn, packet, allowEmpty)
+	if err != nil {
 		_ = conn.Close()
-		delete(c.conns, addr)
+		return nil, err
+	}
+	slot.conn = conn
+	return body, nil
+}
+
+func (c *Client) selectCandidateAddrs(now time.Time) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := len(c.endpoints)
+	if n == 0 {
+		return nil
+	}
+	start := c.nextEndpoint % n
+	if start < 0 {
+		start = 0
+	}
+	usable := make([]int, 0, n)
+	enabled := make([]int, 0, n)
+	for i := 0; i < n; i++ {
+		idx := (start + i) % n
+		ep := c.endpoints[idx]
+		if !ep.Enabled {
+			continue
+		}
+		enabled = append(enabled, idx)
+		if ep.CooldownUntil != nil && now.Before(*ep.CooldownUntil) {
+			continue
+		}
+		usable = append(usable, idx)
+	}
+	chosen := usable
+	if len(chosen) == 0 {
+		chosen = enabled
+	}
+	addrs := make([]string, 0, len(chosen))
+	for _, idx := range chosen {
+		addrs = append(addrs, c.endpoints[idx].Address)
+	}
+	if len(chosen) > 0 {
+		c.nextEndpoint = (chosen[0] + 1) % n
+	}
+	return addrs
+}
+
+func (c *Client) advanceCursor(addr string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := len(c.endpoints)
+	for i := range c.endpoints {
+		if c.endpoints[i].Address == addr {
+			c.nextEndpoint = (i + 1) % n
+			return
+		}
 	}
 }
 
 // Close closes all active server connections.
 func (c *Client) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	var firstErr error
-	for addr, conn := range c.conns {
-		if err := conn.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	slots := make([]*connSlot, 0, len(c.conns))
+	for addr, slot := range c.conns {
+		slots = append(slots, slot)
 		delete(c.conns, addr)
+	}
+	c.mu.Unlock()
+	var firstErr error
+	for _, slot := range slots {
+		slot.mu.Lock()
+		slot.closed = true
+		if slot.conn != nil {
+			if err := slot.conn.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			slot.conn = nil
+		}
+		slot.mu.Unlock()
 	}
 	return firstErr
 }

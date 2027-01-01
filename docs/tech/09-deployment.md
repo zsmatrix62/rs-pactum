@@ -14,7 +14,7 @@
   - Compose 默认 bridge 网络；
   - Compose 只发布 `127.0.0.1:18080:18080`，公网入口由宿主机/外部反向代理终止 HTTPS 后转发到回环 18080；
   - 容器内应用监听 `0.0.0.0:18080`（配置 `[http] listen = "0.0.0.0:18080"` 且显式 `allow_plaintext_container = true`）；该开关默认关闭，禁止普通宿主部署直接无 TLS 监听公网口。
-- 镜像构建使用本机 Go 1.24+ 与宿主机 CA bundle 打包进 `scratch` 镜像（无需 Docker Registry 拉取基础镜像）：`Taskfile.yml` 的 `build` 任务编译 `CGO_ENABLED=0` 静态二进制并复制 CA 证书；容器默认用户 UID 10001，Compose 以调用者 UID/GID 运行以便只读访问 0600 的 age 私钥文件。
+- 镜像构建使用本机 Go 1.24+ 与宿主机 CA bundle 打包进 `scratch` 镜像（无需 Docker Registry 拉取基础镜像）：`Taskfile.yml` 的 `build` 任务编译 `CGO_ENABLED=0` 静态二进制并复制 CA 证书；`GOARCH` 默认取宿主机 `go env GOARCH`（可用 `GOARCH=... task build` 覆盖），`compose.yaml` 不固定 `platform`，因此 x86_64 生产机默认产出 linux/amd64 镜像，跨架构覆盖时需自行匹配 Docker 平台；容器默认用户 UID 10001，Compose 以调用者 UID/GID 运行以便只读访问 0600 的 age 私钥文件。
 
 ## 仓库文件
 
@@ -82,7 +82,7 @@ configs/
 | `task init` | 首次生成 `~/.config/pactum/age/active.key/.pub`（已有 key 不覆盖）；若存在 `configs/pactum.toml` 则加密生成 `configs/pactum.toml.age` |
 | `task seal` | 用当前公钥把 `configs/pactum.toml` 加密到 `configs/pactum.toml.age`（原子写，校验） |
 | `task decrypt` | 用当前私钥解密 `.age` 到本地 `configs/pactum.toml`（0600）供编辑 |
-| `task build` | 编译静态二进制、打包 CA 证书与运行目录，构建 `pactum:local` scratch 镜像 |
+| `task build` | 编译静态二进制（`GOARCH` 默认宿主机架构，可 env 覆盖）、打包 CA 证书与运行目录，构建 `pactum:local` scratch 镜像 |
 | `task up` | 不重建镜像；用当前镜像 + 挂载的 `.age` + secret 强制重建容器并等待 `/readyz` |
 | `task deploy` | 若明文配置更新则先 seal → `task build` → `task up`（代码/镜像变更时） |
 | `task rotate` | 归档旧 key/pub/旧 `.age` → 生成新 keypair → 用旧 key 解密/新 key 重加密配置（内存中，无明文临时文件）→ 原子替换 → **不重建镜像**，仅 `task up` 重建容器；旧 key 保留在 archive |

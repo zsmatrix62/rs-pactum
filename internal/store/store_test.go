@@ -44,7 +44,7 @@ func TestCallerAccountContractEventsAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta, err := st.CalendarMeta(ctx)
-	if err != nil || meta.RangeStart != "2026-01-01" {
+	if err != nil || meta.RangeStart != "2026-01-01" || meta.RangeEnd != "2026-12-31" {
 		t.Fatalf("meta: %+v %v", meta, err)
 	}
 	if ok, err := st.IsTradingDay(ctx, dates[0]); err != nil || !ok {

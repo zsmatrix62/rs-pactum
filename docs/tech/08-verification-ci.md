@@ -25,7 +25,7 @@
 - **`market/fake`**：`map[Symbol]Quote/SecurityInfo`、日历集合、按调用返回错误/缺字段/停牌/涨跌停边界。
 - **`clock` 假时钟**：`Now/Set/Advance` + 手动触发定时器/节拍；推进 08:30/09:30/11:30/13:00/14:57/15:00/跨日驱动调度；不另建 `clock/fake` 包。
 - **MySQL 测试库**：`PACTUM_TEST_MYSQL_DSN`（CI service 或本地 Compose，**不引 testcontainers**）。本地无 DSN 时集成测试显式 skip；**CI 设 `PACTUM_TEST_REQUIRE_DB=1`，DSN 缺失即失败**。
-  - 首次建模板库跑全部迁移；子库按 `SHOW TABLES` **复制全表**并校验表数量，不硬编码表清单；库名带 `pactum_test_<runid>_` 前缀，启动与定时清理超 TTL 的残留库，单测设超时。实现位于 `internal/testkit/isolate.go`：设置 `PACTUM_TEST_ADMIN_DSN` 时每个测试进程创建独立 worker 库（模板 `pactum_test_tpl_<runid>` → 复制全表 → 校验表数），CI/nightly MySQL service 使用 root admin DSN；本地共享实例无建库权限时回退共享库串行（`-p 1`），该受控例外记录于 decisions。
+  - 首次建模板库跑全部迁移；子库按 `SHOW TABLES` **复制全表**并校验表数量，不硬编码表清单；库名格式 `pactum_test_t<unix>_tpl_<runid>` / `pactum_test_t<unix>_<runid>_w<pid>`，启动与定时清理超 TTL 的残留库，单测设超时。实现位于 `internal/testkit/isolate.go`：设置 `PACTUM_TEST_ADMIN_DSN` 时每个测试进程创建独立 worker 库（模板 → 复制全表 → 校验表数），**子库 DSN 使用 admin 凭据**以匹配 CI MySQL 仅授予基础库权限的限制；CI/nightly MySQL service 使用 root admin DSN；各集成测试通过 `testkit.TestDSN(t)` 获取解析后的 DSN，避免顺序依赖；本地共享实例无建库权限时回退共享库串行（`-p 1`），该受控例外记录于 decisions。
   - 普通用例可用每 worker 共享库 + 唯一键/账户范围隔离；**engine 扫描类（全局查询/到期/日终/核对/认领）与并发/锁用例必须用独立库并真实提交**（回滚夹具会隐藏行锁与串扰）。
 - **API harness**：`{URL, Store, Broker, Market, Clock, LogBuf}`；辅助发送请求、断言状态码/错误体；canary 哨兵写入 API Key/密码/密文走正常、校验失败、登录失败、券商报错、panic、审计截断、轮换路径，断言响应/日志/审计/事件不含哨兵、完整 Authorization/密文及其 base64。
 - **确定性**：回放注入固定 Clock + 确定性 ID 生成器（计数器+场景前缀）；`IDGen` 与崩溃 `Hooks` 为包内测试可见注入点（经 `export_test.go` 或非导出选项设置，生产构建恒为 nil、零开销）。
@@ -73,12 +73,12 @@
 
 ## CI 流水线（PR 必需门禁 + nightly/手动）
 
-1. **格式/静态检查**：`gofmt -l`/`goimports -l` 无差异（goimports 版本固定）；`go vet ./...`；**golangci-lint 固定版本**（配置入库 `.golangci.yml`，只启用 `govet/staticcheck/errcheck/ineffassign/unused/gosec`；不叠加 staticcheck CLI）；action 与工具版本 pin。
+1. **格式/静态检查**：`gofmt -l` 无差异（当前 CI 未接 goimports）；`go vet ./...` 与 `go vet -tags integration ./test/e2e`；**golangci-lint 固定版本**（配置入库 `.golangci.yml`，只启用 `govet/staticcheck/errcheck/ineffassign/unused/gosec`；不叠加 staticcheck CLI）；action 与工具版本 pin。
 2. **单测（独立 job，`CGO_ENABLED=1` + gcc）**：`go test -race -short ./...`（`t.Parallel()`）；无 MySQL/网络。与静态构建 job 分开。
-3. **MySQL 集成（PR 必需）**：CI service 起**当前受支持的 8.0 最新 patch**镜像并 **pin digest**（设计最低兼容仍为 8.0.17，不把 EOL 8.0.17 当 CI 镜像；nightly 另跑 8.4 LTS 兼容）；`PACTUM_TEST_MYSQL_DSN` 必填；`go test -race ./internal/store ./internal/engine ./internal/api`（含并发提交/锁/扫描用例；启动断言 version≥8.0.17、RC、UTC、lock timeout、sql_mode、二进制排序规则）。
+3. **MySQL 集成（PR 必需）**：CI service 使用 `mysql:8.0.40`（当前固定 8.0 patch tag，尚未 pin digest；设计最低兼容仍为 8.0.17，不把 EOL 8.0.17 当 CI 镜像；nightly 另跑 8.4 LTS 兼容）；`PACTUM_TEST_MYSQL_DSN` 必填，`PACTUM_TEST_ADMIN_DSN` 用于 per-process 隔离库建库/迁移/清理，子库 DSN 使用 admin 凭据；`go test -race ./internal/contract ./internal/pricing ./internal/account ./internal/engine ./internal/store ./internal/api ./internal/market/... ./internal/broker/...`（含并发提交/锁/扫描用例），随后在同一 MySQL job 跑无密钥确定性 `TestMiaoxiangFullFlowAPIServer`（`-tags integration`）；启动断言 version≥8.0.17、RC、UTC、lock timeout、sql_mode、二进制排序规则。
 4. **回放/API 契约（PR 必需）**：`go test ./internal/engine ./internal/api` 场景回放 + httptest 契约/错误码与字段白名单校验/幂等并发/游标/限流/canary/readyz/关闭；**断言错误码与字段白名单，不做全量响应 golden**。
 5. **Fuzz**：PR 只跑种子语料（不执行 `-fuzz`）；nightly 对每个 target 循环执行（`go test -run=^$ -fuzz=FuzzDecodeStrict -fuzztime=30s ./internal/contract` 等，含 pricing 数量/限价整数边界）；失败语料上传并入库。
-6. **依赖/漏洞**：`go mod verify`、`go mod tidy -diff` 无漂移、`go.sum` 锁定；`govulncheck`（版本固定）PR 提供告警报告，nightly **必须绿**，仅允许 triage 基线中带原因与期限的公告豁免。
+6. **依赖/漏洞**：`go mod verify`、`go mod tidy -diff` 无漂移、`go.sum` 锁定；`govulncheck`（当前固定 `v1.1.4`）在 PR static job 以 `continue-on-error` 提供 warning 报告（不阻断必需门禁），nightly **必须绿**，仅允许 triage 基线中带原因与期限的公告豁免。
 7. **构建（独立 job）**：`CGO_ENABLED=0` 静态二进制；`-trimpath`；`-ldflags "-s -w -X main.version=… -X main.commit=… -X main.date=…"`；产物+checksum；**上传测试报告、追溯矩阵报告、失败清单**。
 8. **迁移校验**：空库与“**上一个 release tag** 的 schema+数据”（首版为空基线）跑 `go run ./cmd/pactum migrate`：断言版本/checksum、重复执行幂等、checksum 不符/版本超前拒绝、迁移锁并发、`serve` 拒绝自动迁移；**用 DDL 账号执行迁移，再验证仅 DML 运行账号不能执行 DDL**。
 9. **缓存/耗时**：module/build cache 键含 `go.sum`+Go 版本+OS+arch；PR 目标 ≤5 分钟（不含 e2e），各 job 并行。
@@ -86,7 +86,7 @@
 
 ### 模拟盘 e2e 与真实网络
 
-- 真实网络一律 `//go:build integration`，**PR 不跑**；仅 main/tag 的定时/`workflow_dispatch` + environment 审批；**禁止 `pull_request_target` 或任意分支手动触发获取 secrets**。
+- 真实网络一律 `//go:build integration`，**PR 不跑**；仅 main/tag 的定时/`workflow_dispatch` + environment 审批；**禁止 `pull_request_target` 或任意分支手动触发获取 secrets**。使用确定性 stub 券商且不需要 secrets 的 `TestMiaoxiangFullFlowAPIServer` 在 PR mysql job 中运行（真实 MySQL/handlers，无外部网络）。
 - 凭据仅经 CI secret store → 环境变量注入；测试内密文写隔离测试库；使用**专用测试账户**，测试库/数据带 TTL 清理（崩溃后仍可清）；日志/制品/canary 断言不含 API Key/Authorization/密文。
 - **缺凭据/跳过在 nightly 不算通过**：nightly 缺凭据直接失败或明确标“未验证”（不得绿）；发布要求最近一次 e2e 成功或书面豁免。
 - 覆盖（对应设计 10）：开户/重开、契约创建、信号 accepted/rejected/queued、下单、成交/部分成交、撤单确认、委托查询、事件轮询、账户状态、重启自动恢复、账户离线/重登、跨调用方隔离、妙想能力口径（无会话/无客户端委托号/OrderReportsComplete=false；Trades 由委托聚合合成但不被引擎消费）、测试后清理。CI 中以确定性 stub 券商 + 真实 MySQL/API handler 跑 `TestMiaoxiangFullFlowAPIServer`；真实网络全流程 `TestMiaoxiangRealSimulatedFlow` 需设置 `PACTUM_MIAOXIANG_FULL_E2E=1` 及 `PACTUM_MIAOXIANG_API_KEY`、`PACTUM_MIAOXIANG_E2E_SYMBOL`、`PACTUM_MIAOXIANG_E2E_LIMIT_CENTS`、`PACTUM_MIAOXIANG_E2E_QUANTITY`（nightly e2e job 已接线，缺凭据/参数按文档硬失败）。

@@ -42,11 +42,30 @@ func (e *Engine) TerminateContract(ctx context.Context, callerID contract.Caller
 	if err != nil {
 		return contract.Contract{}, err
 	}
-	// Best-effort cancel in-flight orders; terminal state is already committed.
-	_ = e.acct.WithBroker(ctx, c.Spec.AccountKey, func(b broker.Broker) error {
+	// Best-effort reclaim/cancel in-flight orders; terminal state is already committed.
+	e.reclaimUnstartedPendingOrders(ctx, c, now)
+	if err := e.acct.WithBroker(ctx, c.Spec.AccountKey, func(b broker.Broker) error {
 		return e.cancelOpenOrdersLocked(ctx, b, c, now)
-	})
+	}); err != nil {
+		e.log.Warn("terminate cancel open orders failed", "contract_id", c.ContractID, "error", err)
+	}
 	return c, nil
+}
+
+func (e *Engine) reclaimUnstartedPendingOrders(ctx context.Context, c contract.Contract, now time.Time) {
+	orders, err := e.st.ListOrders(ctx, c.CallerID, c.ContractID)
+	if err != nil {
+		e.log.Warn("list orders for pending reclaim failed", "contract_id", c.ContractID, "error", err)
+		return
+	}
+	for _, o := range orders {
+		if o.Status != contract.OrderPendingSubmit || o.SubmitStartedAt != nil {
+			continue
+		}
+		if _, rerr := e.st.ReclaimStuckPendingSubmit(ctx, o.OrderID, now, now); rerr != nil {
+			e.log.Warn("reclaim pending submit failed", "order_id", o.OrderID, "error", rerr)
+		}
+	}
 }
 
 func (e *Engine) ResumeContract(ctx context.Context, callerID contract.CallerID, contractID contract.ContractID) (contract.Contract, error) {
@@ -60,11 +79,13 @@ func (e *Engine) ResumeContract(ctx context.Context, callerID contract.CallerID,
 		return contract.Contract{}, store.ErrInvalidContractState
 	}
 	if c.Status == contract.ContractActive {
+		e.DequeueOnce(ctx, callerID, contractID)
 		return c, nil
 	}
 	// paused: resolve unknown orders under the account lock, then decide target state.
 	var result contract.Contract
 	withErr := e.acct.WithBroker(ctx, c.Spec.AccountKey, func(b broker.Broker) error {
+		now = e.clk.Now().UTC()
 		orders, err := e.st.ListOrders(ctx, callerID, contractID)
 		if err != nil {
 			return err
@@ -115,19 +136,27 @@ func (e *Engine) ResumeContract(ctx context.Context, callerID contract.CallerID,
 			if cur.Status.Terminal() {
 				return store.ControlDecision{}, store.ErrInvalidContractState
 			}
+			if cur.Status == target && !cur.PausedByUser {
+				return store.ControlDecision{Status: target, PausedByUser: false}, nil
+			}
 			return store.ControlDecision{Status: target, PausedByUser: false, Event: event}, nil
 		})
 		if err != nil {
 			return err
 		}
 		result = updated
-		if target == contract.ContractExpired || target == contract.ContractTerminated {
-			_ = e.cancelOpenOrdersLocked(ctx, b, result, now)
+		if target == contract.ContractExpired && updated.Status == contract.ContractExpired {
+			if cerr := e.cancelOpenOrdersLocked(ctx, b, result, now); cerr != nil {
+				e.log.Warn("resume expiry cancel open orders failed", "contract_id", result.ContractID, "error", cerr)
+			}
 		}
 		return nil
 	})
 	if withErr != nil {
 		return contract.Contract{}, withErr
+	}
+	if result.Status == contract.ContractActive {
+		e.DequeueOnce(ctx, callerID, contractID)
 	}
 	return result, nil
 }
@@ -166,7 +195,7 @@ func (e *Engine) resolveUnknownOrderLocked(ctx context.Context, b broker.Broker,
 		if match == nil {
 			return store.ErrResumeBlocked
 		}
-		return e.applyRemoteOrderLocked(ctx, c.CallerID, c, o, match, true, now)
+		return e.applyRemoteOrderLocked(ctx, b, o, match, true, now)
 	}
 	q := broker.OrderQuery{Symbol: broker.Symbol(o.Symbol)}
 	today := market.BeijingDate(now)
@@ -219,7 +248,7 @@ func (e *Engine) resolveUnknownOrderLocked(ctx context.Context, b broker.Broker,
 	if len(candidates) != 1 {
 		return store.ErrResumeBlocked
 	}
-	return e.applyRemoteOrderLocked(ctx, c.CallerID, c, o, &candidates[0], true, now)
+	return e.applyRemoteOrderLocked(ctx, b, o, &candidates[0], true, now)
 }
 
 func findRemoteOrder(items []broker.RemoteOrder, id string, o store.OrderRow) *broker.RemoteOrder {
@@ -231,7 +260,7 @@ func findRemoteOrder(items []broker.RemoteOrder, id string, o store.OrderRow) *b
 	// EMTL short id match when full id not bound yet.
 	if o.BrokerOrderNo != nil && *o.BrokerOrderNo != "" {
 		for i := range items {
-			if items[i].Ref.ShortID == *o.BrokerOrderNo && (o.BrokerOrderDate == nil || items[i].Ref.Date == *o.BrokerOrderDate) {
+			if items[i].Ref.ShortID == *o.BrokerOrderNo && orderDateMatches(items[i].Ref.Date, o.BrokerOrderDate) {
 				return &items[i]
 			}
 		}
@@ -239,44 +268,36 @@ func findRemoteOrder(items []broker.RemoteOrder, id string, o store.OrderRow) *b
 	return nil
 }
 
-func (e *Engine) applyRemoteOrderLocked(ctx context.Context, callerID contract.CallerID, c contract.Contract, o store.OrderRow, ro *broker.RemoteOrder, preserveContract bool, now time.Time) error {
+func (e *Engine) applyRemoteOrderLocked(ctx context.Context, b broker.Broker, o store.OrderRow, ro *broker.RemoteOrder, preserveContract bool, now time.Time) error {
 	if ro.Status == broker.StatusUnknown {
 		return store.ErrResumeBlocked
 	}
 	status := mapBrokerStatus(ro.Status)
 	filled := contract.Shares(ro.FilledQty)
-	var brokerID *string
-	if ro.Ref.ID != "" {
-		v := ro.Ref.ID
-		brokerID = &v
+	if status == contract.OrderFilled && filled == 0 {
+		filled = o.Qty
 	}
-	var brokerNo, brokerDate *string
-	if ro.Ref.ShortID != "" {
-		v := ro.Ref.ShortID
-		brokerNo = &v
-	}
-	if ro.Ref.Date != "" {
-		v := normalizeDate(ro.Ref.Date)
-		brokerDate = &v
-	}
+	brokerID := ptrString(ro.Ref.ID)
+	brokerNo := ptrString(ro.Ref.ShortID)
+	brokerDate := ptrString(normalizeDate(ro.Ref.Date))
+	raw := ptrString(ro.RawStatus)
+	reject := ptrString(ro.RejectReason)
 	ev := eventForOrderStatus(status)
-	var reject *string
-	if ro.RejectReason != "" {
-		v := ro.RejectReason
-		reject = &v
-	}
-	raw := ro.RawStatus
 	var submittedAt *time.Time
-	if status == contract.OrderSubmitted || status == contract.OrderPartiallyFilled || status == contract.OrderFilled || status == contract.OrderCanceled || status == contract.OrderRejected {
-		if !ro.OrderTime.IsZero() {
-			t := ro.OrderTime.UTC()
-			submittedAt = &t
-		}
+	if !ro.OrderTime.IsZero() && o.SubmittedAt == nil &&
+		(status == contract.OrderSubmitted || status == contract.OrderPartiallyFilled || status == contract.OrderFilled || status == contract.OrderCanceled || status == contract.OrderRejected) {
+		t := ro.OrderTime.UTC()
+		submittedAt = &t
+	}
+	fills := e.fillInputsFromTrades(ctx, b, o, ro, status, filled, now)
+	var fillQtyPtr *contract.Shares
+	if len(fills) == 0 {
+		fillQtyPtr = &filled
 	}
 	return e.st.ApplyOrderUpdate(ctx, store.OrderUpdateInput{
-		OrderID: o.OrderID, Now: now, NewStatus: status, FilledQty: &filled,
+		OrderID: o.OrderID, Now: now, NewStatus: status, FilledQty: fillQtyPtr,
 		BrokerOrderID: brokerID, BrokerOrderNo: brokerNo, BrokerOrderDate: brokerDate,
-		BrokerRawStatus: &raw, RejectReason: reject, SubmittedAt: submittedAt,
+		BrokerRawStatus: raw, RejectReason: reject, SubmittedAt: submittedAt, Fills: fills,
 		EventType: ev, PreserveContractStatus: preserveContract,
 	})
 }
@@ -323,25 +344,25 @@ func (e *Engine) cancelOpenOrdersLocked(ctx context.Context, b broker.Broker, c 
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, o := range orders {
 		if o.Status == contract.OrderPendingSubmit && o.SubmitStartedAt == nil {
-			_, _ = e.st.ReclaimStuckPendingSubmit(ctx, o.OrderID, now.Add(24*time.Hour), now)
+			if _, rerr := e.st.ReclaimStuckPendingSubmit(ctx, o.OrderID, now, now); rerr != nil {
+				e.log.Warn("reclaim pending submit failed", "order_id", o.OrderID, "error", rerr)
+				errs = append(errs, rerr)
+			}
 			continue
 		}
 		if o.Status != contract.OrderSubmitted && o.Status != contract.OrderPartiallyFilled {
+			// Started pending submits and unknown orders are handled by the
+			// started-pending/unknown reconciliation and terminal cancel sweep.
 			continue
 		}
-		ref, ok := orderRef(o)
-		if !ok {
-			continue
+		if cerr := e.cancelOrderOpenLocked(ctx, b, o, now); cerr != nil {
+			errs = append(errs, cerr)
 		}
-		changed, err := e.st.RecordCancelAttempt(ctx, o.OrderID, now)
-		if err != nil || !changed {
-			continue
-		}
-		_, _ = b.Cancel(ctx, ref)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func orderRef(o store.OrderRow) (broker.OrderRef, bool) {

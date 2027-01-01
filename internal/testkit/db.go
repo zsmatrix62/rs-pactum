@@ -2,7 +2,6 @@ package testkit
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,13 +16,7 @@ func OpenTestStore(t *testing.T) *store.Store {
 	if testing.Short() {
 		t.Skip("integration: -short")
 	}
-	dsn := testDSN(t)
-	if dsn == "" {
-		if os.Getenv("PACTUM_TEST_REQUIRE_DB") == "1" {
-			t.Fatal("PACTUM_TEST_MYSQL_DSN is required in this environment")
-		}
-		t.Skip("integration: PACTUM_TEST_MYSQL_DSN not set")
-	}
+	dsn := TestDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	st, err := store.Open(ctx, dsn)

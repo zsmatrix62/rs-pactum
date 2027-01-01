@@ -34,7 +34,9 @@ type Adapter struct {
 var _ broker.Broker = (*Adapter)(nil)
 
 func NewAdapter(cfg Config) *Adapter {
-	return &Adapter{client: NewClient(cfg), now: time.Now}
+	client := NewClient(cfg)
+	client.disableAutoRelogin = true
+	return &Adapter{client: client, now: time.Now}
 }
 
 func (a *Adapter) Kind() broker.BrokerKind {
@@ -140,12 +142,13 @@ func (a *Adapter) Login(ctx context.Context, req broker.LoginRequest) (broker.Se
 	username := strings.TrimSpace(req.Credential.Username)
 	password := req.Credential.Password
 	offline := broker.SessionState{Status: broker.SessionOffline}
+	// Drop any previous session before a new login attempt so a failure can
+	// never resurrect the old validate key or stored credentials.
+	a.client.clearCredentials()
 	if username == "" || password == "" {
-		a.client.clearValidateKey()
 		return offline, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: "missing username or password"}
 	}
 	if err := ValidateUsername(username); err != nil {
-		a.client.clearValidateKey()
 		return offline, &broker.BrokerError{Kind: broker.ErrAuthFailed, MaybeSent: false, RawSummary: err.Error()}
 	}
 	_, err := a.client.loginWithDurationAttempts(ctx, username, password, 180, clampMaxAttempts(req.MaxAttempts))
@@ -860,22 +863,40 @@ func cancelOrderStr(ref broker.OrderRef) (string, error) {
 	date := strings.TrimSpace(ref.Date)
 	short := strings.TrimSpace(ref.ShortID)
 	if id != "" {
-		if err := CheckOrderStr(id); err != nil {
-			return "", err
+		idDate, idShort, ok := strings.Cut(id, "_")
+		if !ok {
+			return "", invalidInputError("OrderRef 需要形如 YYYYMMDD_编号 的 ID")
 		}
-		idDate, idShort, _ := strings.Cut(id, "_")
+		normIDDate, ok := NormalizeDate(idDate)
+		if !ok {
+			return "", invalidInputError("OrderRef ID 日期不合法")
+		}
 		if date == "" {
-			date = idDate
-		} else if date != idDate {
-			return "", invalidInputError("OrderRef ID 与 Date 不一致")
+			date = normIDDate
+		} else {
+			normDate, ok := NormalizeDate(date)
+			if !ok {
+				return "", invalidInputError("OrderRef Date 不合法")
+			}
+			if normDate != normIDDate {
+				return "", invalidInputError("OrderRef ID 与 Date 不一致")
+			}
+			date = normDate
 		}
 		if short == "" {
 			short = idShort
 		} else if short != idShort {
 			return "", invalidInputError("OrderRef ID 与 ShortID 不一致")
 		}
-	} else if date == "" || short == "" {
-		return "", invalidInputError("OrderRef 需要 Date+ShortID 或 ID")
+	} else {
+		if date == "" || short == "" {
+			return "", invalidInputError("OrderRef 需要 Date+ShortID 或 ID")
+		}
+		normDate, ok := NormalizeDate(date)
+		if !ok {
+			return "", invalidInputError("OrderRef Date 不合法")
+		}
+		date = normDate
 	}
 	orderStr := date + "_" + short
 	if err := CheckOrderStr(orderStr); err != nil {

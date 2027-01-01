@@ -25,20 +25,21 @@ var (
 )
 
 type Engine struct {
-	st        *store.Store
-	acct      *account.Service
-	quotes    market.QuoteSource
-	calendar  market.CalendarSource
-	clk       clock.Clock
-	cfg       config.EngineConfig
-	log       *slog.Logger
-	ready     atomic.Bool
-	cancel    context.CancelFunc
-	rootCtx   context.Context
-	wg        sync.WaitGroup
-	recoverMu sync.Mutex
-	recovered map[contract.AccountKey]bool
-	hooks     *hooks
+	st         *store.Store
+	acct       *account.Service
+	quotes     market.QuoteSource
+	calendar   market.CalendarSource
+	clk        clock.Clock
+	cfg        config.EngineConfig
+	log        *slog.Logger
+	ready      atomic.Bool
+	cancel     context.CancelFunc
+	rootCtx    context.Context
+	wg         sync.WaitGroup
+	recoverMu  sync.Mutex
+	recovered  map[contract.AccountKey]bool
+	recovering map[contract.AccountKey]bool
+	hooks      *hooks
 }
 
 func New(st *store.Store, acct *account.Service, quotes market.QuoteSource, cal market.CalendarSource, clk clock.Clock, cfg config.EngineConfig, log *slog.Logger) *Engine {
@@ -48,7 +49,7 @@ func New(st *store.Store, acct *account.Service, quotes market.QuoteSource, cal 
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Engine{st: st, acct: acct, quotes: quotes, calendar: cal, clk: clk, cfg: cfg, log: log, recovered: map[contract.AccountKey]bool{}}
+	return &Engine{st: st, acct: acct, quotes: quotes, calendar: cal, clk: clk, cfg: cfg, log: log, recovered: map[contract.AccountKey]bool{}, recovering: map[contract.AccountKey]bool{}}
 }
 
 func (e *Engine) rootContext() context.Context {
@@ -103,6 +104,41 @@ func (e *Engine) markRecovered(key contract.AccountKey) {
 	e.recoverMu.Unlock()
 }
 
+func (e *Engine) resetRecovered(key contract.AccountKey) {
+	e.recoverMu.Lock()
+	delete(e.recovered, key)
+	e.recoverMu.Unlock()
+}
+
+func (e *Engine) beginRecovery(key contract.AccountKey) bool {
+	e.recoverMu.Lock()
+	defer e.recoverMu.Unlock()
+	if e.recovering[key] {
+		return false
+	}
+	e.recovering[key] = true
+	return true
+}
+
+func (e *Engine) endRecovery(key contract.AccountKey) {
+	e.recoverMu.Lock()
+	delete(e.recovering, key)
+	e.recoverMu.Unlock()
+}
+
+// AccountReady reconciles a newly created or reopened account and marks it recovered.
+func (e *Engine) AccountReady(ctx context.Context, key contract.AccountKey) error {
+	ctx = e.withHooks(ctx)
+	e.resetRecovered(key)
+	if err := e.reconcileAccountStartup(ctx, key); err != nil {
+		return err
+	}
+	e.sweepTerminalCancels(ctx, key)
+	e.dispatchQueuedForAccount(ctx, key, true)
+	e.markRecovered(key)
+	return nil
+}
+
 // WaitRecovered waits until an account has completed startup recovery or timeout expires.
 func (e *Engine) WaitRecovered(key contract.AccountKey, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
@@ -124,14 +160,15 @@ func (e *Engine) calendarAvailable(ctx context.Context, now time.Time) (bool, er
 		return false, err
 	}
 	today := market.BeijingDate(now)
-	next := market.BeijingDate(market.DateOnly(now).AddDate(0, 0, 1))
+	nextDay := market.DateOnly(now).AddDate(0, 0, 1)
+	next := market.BeijingDate(nextDay)
 	if meta.RangeStart == "" || meta.RangeEnd == "" {
 		return false, nil
 	}
 	if today < meta.RangeStart || next > meta.RangeEnd {
 		return false, nil
 	}
-	hasNext, err := e.st.HasTradingDayOnOrAfter(ctx, market.DateOnly(now))
+	hasNext, err := e.st.HasTradingDayOnOrAfter(ctx, nextDay)
 	if err != nil {
 		return false, err
 	}
@@ -228,17 +265,28 @@ func (e *Engine) nextCalendarRefreshTarget(now time.Time) time.Time {
 func (e *Engine) CreateContract(ctx context.Context, callerID contract.CallerID, spec contract.Spec) (store.CreateResult, error) {
 	ctx = e.withHooks(ctx)
 	now := e.clk.Now().UTC()
-	if err := contract.ValidateCreateTime(spec, now); err != nil {
-		return store.CreateResult{}, err
-	}
-	if len(spec.Symbol) >= 2 && string(spec.Symbol)[len(spec.Symbol)-2:] == "BJ" {
-		return store.CreateResult{}, contract.FieldErrorf("symbol", "BJ symbols are not supported in this version")
-	}
 	if _, err := e.acct.GetAccountRow(ctx, callerID, spec.AccountKey); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return store.CreateResult{}, store.ErrNotFound
 		}
 		return store.CreateResult{}, err
+	}
+	fp, err := contract.ComputeFingerprint(spec, contract.FingerprintVersion1)
+	if err != nil {
+		return store.CreateResult{}, err
+	}
+	// Idempotent replay/conflict check precedes create-time/calendar validation so a
+	// retried create remains replayable after valid_until or during calendar outage.
+	if replay, found, err := e.st.LookupContractReplay(ctx, callerID, spec, fp); err != nil {
+		return store.CreateResult{}, err
+	} else if found {
+		return replay, nil
+	}
+	if err := contract.ValidateCreateTime(spec, now); err != nil {
+		return store.CreateResult{}, err
+	}
+	if len(spec.Symbol) >= 2 && string(spec.Symbol)[len(spec.Symbol)-2:] == "BJ" {
+		return store.CreateResult{}, contract.FieldErrorf("symbol", "BJ symbols are not supported in this version")
 	}
 	ok, err := e.calendarAvailable(ctx, now)
 	if err != nil {
@@ -246,10 +294,6 @@ func (e *Engine) CreateContract(ctx context.Context, callerID contract.CallerID,
 	}
 	if !ok {
 		return store.CreateResult{}, ErrCalendarUnavailable
-	}
-	fp, err := contract.ComputeFingerprint(spec, contract.FingerprintVersion1)
-	if err != nil {
-		return store.CreateResult{}, err
 	}
 	id, err := NewID("ctr")
 	if err != nil {

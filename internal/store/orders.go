@@ -140,6 +140,24 @@ func (s *Store) ListOrdersForClosing(ctx context.Context, tradeDate string) ([]O
 	return s.queryOrders(ctx, `SELECT `+orderColumns+` FROM pctm_orders WHERE trade_date<=? AND submit_started_at IS NOT NULL AND status IN ('pending_submit','submitted','partially_filled') ORDER BY account_key, order_id`, tradeDate)
 }
 
+// ListOrdersForTerminalCancel lists open or unstarted-pending orders whose contract
+// is terminated/expired, so the engine can converge cancels/reclaims. Completed
+// contracts are intentionally excluded.
+func (s *Store) ListOrdersForTerminalCancel(ctx context.Context, accountKey contract.AccountKey, cancelAttemptBefore time.Time, limit int) ([]OrderRow, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	q := `SELECT ` + orderColumns + ` FROM pctm_orders WHERE contract_id IN (SELECT contract_id FROM pctm_contracts WHERE status IN ('terminated','expired')) AND (status IN ('submitted','partially_filled') OR (status='pending_submit' AND submit_started_at IS NULL)) AND (cancel_last_attempt_at IS NULL OR cancel_last_attempt_at <= ?)`
+	args := []any{cancelAttemptBefore.UTC()}
+	if accountKey != "" {
+		q += " AND account_key=?"
+		args = append(args, string(accountKey))
+	}
+	q += " ORDER BY updated_at, order_id LIMIT ?"
+	args = append(args, limit)
+	return s.queryOrders(ctx, q, args...)
+}
+
 func (s *Store) LastOrderTradeDate(ctx context.Context, contractID contract.ContractID) (string, error) {
 	var d sql.NullString
 	if err := s.db.QueryRowContext(ctx, `SELECT DATE_FORMAT(MAX(trade_date), '%Y-%m-%d') FROM pctm_orders WHERE contract_id=?`, contractID).Scan(&d); err != nil {
@@ -236,6 +254,34 @@ func (s *Store) ListContractsForMaxDays(ctx context.Context, today string) ([]co
 func (s *Store) StartSubmit(ctx context.Context, orderID contract.OrderID, now time.Time) (bool, error) {
 	var changed bool
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		callerID, contractID, err := lockCallerForOrder(ctx, tx, orderID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		if err := lockCallerRowTx(ctx, tx, callerID); err != nil {
+			return err
+		}
+		crow := tx.QueryRowContext(ctx, `SELECT `+contractSelectColumns+` FROM pctm_contracts WHERE contract_id=? FOR UPDATE`, contractID)
+		c, err := scanContract(crow)
+		if err != nil {
+			return err
+		}
+		orow := tx.QueryRowContext(ctx, `SELECT `+orderColumns+` FROM pctm_orders WHERE order_id=? FOR UPDATE`, orderID)
+		cur, err := scanOrder(orow)
+		if err != nil {
+			return err
+		}
+		if cur.Status != contract.OrderPendingSubmit || cur.SubmitStartedAt != nil {
+			return nil
+		}
+		if c.Status.Terminal() {
+			// Contract is already terminated/expired/completed; leave the order
+			// unstarted for terminal cancel sweep/reclaim.
+			return nil
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE pctm_orders SET submit_started_at=?, updated_at=? WHERE order_id=? AND status='pending_submit' AND submit_started_at IS NULL`, now.UTC(), now.UTC(), orderID)
 		if err != nil {
 			return err

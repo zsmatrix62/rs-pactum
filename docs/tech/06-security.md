@@ -16,7 +16,7 @@
 - **解密失败**：一律归类 `decrypt_failed`，不回显细节、不回退空凭据/跳过校验；不解密成功不得进入登录/交易路径。
 - **密钥来源（选择：整文件 age 加密 + 容器外挂挂载）**：
   - 真实配置 `configs/pactum.toml`（本地明文，0600、gitignored）在 `[keys.encryption]` / `[keys.fingerprint]` 中以 `key_id = "<base64(32 字节)>"` 保存多版本密钥环，`keys.fuyao_api_key`、DB DSN 同在其中；`task seal` 用操作机本机的 age X25519 公钥整文件加密为 `configs/pactum.toml.age`，镜像不再内嵌任何配置。
-  - 容器运行时只读挂载 `/etc/pactum/pactum.toml.age`，通过 Compose secret 只读挂载操作机本机私钥到 `/run/secrets/pactum_age_key`；age 私钥默认在 `~/.config/pactum/age/active.key`（0600，仓库/镜像/服务器配置中均不存在），不在 TOML 内或 `PACTUM_*` 环境变量覆盖中。
+  - 容器运行时只读挂载 `/etc/pactum/pactum.toml.age`，通过 Compose secret 只读挂载操作机本机私钥到 `/run/secrets/pactum_age_key`；age 私钥默认在 `~/.config/pactum/age/active.key`（0600，仓库/镜像/服务器配置中均不存在），不在 TOML 内或 `PACTUM_*` 环境变量覆盖中；配置/identity 读取拒绝符号链接（头文件读取同 fd 防 TOCTOU）。
   - 加载强制校验：`key_id` 1..32 `[a-z0-9_-]`、无重复、每个密钥恰好 32 字节 base64、默认 key_id 必须存在；明文配置权限 ≤0640，age 密文配置权限 ≤0644；解密失败/缺 identity fail-closed，错误与日志不回显明文/密钥。
   - 默认写入 `key_id`：`keys.encryption_default_key_id` / `keys.fingerprint_default_key_id`（TOML 密文配置内），轮换先加新 key 并切换默认，经 `task decrypt` → 编辑 → `task seal` → `task up` 生效（无需重建镜像）。
   - 配置不热加载；不引入云 KMS/凭据服务（成本与部署边界考虑），age 私钥由操作者本机持有并单独离线备份。
@@ -61,7 +61,7 @@
 ## 敏感数据、日志与审计
 
 - `Credential` 实现 `String()/GoString()/slog.LogValuer` 返回 `***`；错误包装用固定文案，不透传底层报文/凭据；审计/事件不含凭据/密文/会话/API Key。
-- **slog 脱敏**：自定义 `ReplaceAttr`/`Handler` 包装；敏感键集合（`authorization`/`api_key`/`apikey`/`password`/`credentials`/`token`/`cookie` 等）统一 `[REDACTED]`；访问日志只记 method、path（剔除或脱敏 query）、status、耗时、`caller_id`、`request_id`，不记录 body/header；`pctm_account_secrets` 行结构不实现明文日志。
+- **slog 脱敏**：自定义 `ReplaceAttr`/`Handler` 包装；敏感键集合（`authorization`/`api_key`/`apikey`/`password`/`credentials`/`token`/`cookie` 等）统一 `[REDACTED]`；`broker.Credential` 实现 `slog.LogValuer` 返回 `***`；访问日志只记 method、path（剔除或脱敏 query）、status、耗时、`caller_id`、`request_id`，不记录 body/header；`pctm_account_secrets` 行结构不实现明文日志。
 - **错误映射集中**：typed error → `{code,message,details}`；仅 `VALIDATION_ERROR` 带字段路径；内部错误固定 `"internal error"`；不暴露 SQL/券商原始文本/凭据；券商认证失败 `422 ACCOUNT_LOGIN_FAILED`、上游失败 `503 BROKER_UNAVAILABLE`、限流 `429 RATE_LIMITED`（+Retry-After）、请求体超限 `413 PAYLOAD_TOO_LARGE`（已补入 07）。
 - **审计**：`contract.AuditKind` + 类型化 payload（不用 `map[string]any`），只对白名单安全字段输出；写库前经 `RedactAudit`；单条 >16KB 按字段优先级截断（**必保拒因/证券/券商状态/关键 ID**，仍为合法 JSON）并置 `truncated=true`（`audit_logs.truncated` 列）；请求/响应摘要必须剔除 `validate_key`/Cookie/API Key/Authorization；永不包含凭据/密文/会话。
 - **panic/recover**：HTTP 中间件与**所有后台 goroutine/worker/调度/续期循环**顶层均设 recover；recover 只记录 panic 类型、堆栈、request_id，**不记录 `panic(v)` 原值/请求体/头**（防 canary 经 panic 泄漏）；worker 单任务 panic 记录后继续/调度器按受控退化，DB 为事实来源可重试；HTTP 返回 `500 INTERNAL_ERROR`。
