@@ -1,8 +1,5 @@
 # local secrets / configuration
-/configs/pactum.local.yaml
 /configs/local/
-*.local.yaml
-*.keys
 .env
 .env.*
 /pactum
